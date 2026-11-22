@@ -8,16 +8,16 @@ defaults:
     agent: claude             # claude | codex | agy
     model: opus               # models and efforts: Agent CLIs page (follows the installed CLI version)
     effort: high
-    autocompact: null         # tokens before auto-compaction (null = CLI default)
-    rotate_at_tokens: null    # start a fresh meta-work session when context exceeds this
+    autocompact: 200k         # tokens before auto-compaction (null = CLI default)
+    rotate_at_compact: null   # claude: after this many compactions, continue in a fresh meta-work session
     chrome: false             # claude only: give the meta-work Claude in Chrome (the human's browser)
   meta_advisor:               # consulted by the meta-work through loop advise
     agent: claude
     model: opus
     effort: high
-    autocompact: null
+    autocompact: 500k
   workers:                    # the meta-work picks the CLI per worker; model/effort are fixed here
-    claude: {enabled: true, model: opus, effort: high, autocompact: null}
+    claude: {enabled: true, model: opus, effort: high, autocompact: 250k}
     codex:  {enabled: true, model: gpt-6-astra, effort: high, autocompact: null}
     agy:    {enabled: false, model: gemini-4-argon, effort: high}   # agy has no autocompact setting
   budget:                     # tokens and time are tracked, not limited

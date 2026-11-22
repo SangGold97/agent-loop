@@ -241,6 +241,10 @@ def config_errors(doc: dict) -> list[str]:
             errors.append(f"{kind}.agent must be one of {', '.join(ADAPTERS)}, not {mw.get('agent')!r}")
         else:
             errors.append(check_agent_conf(mw["agent"], mw, catalog))
+        rotate = mw.get("rotate_at_compact")
+        if rotate is not None and (isinstance(rotate, bool) or not isinstance(rotate, int) or rotate < 1):
+            errors.append(f"{kind}.rotate_at_compact must be a whole number of compactions (1 or more) or empty, "
+                          f"not {rotate!r}")
     for agent, conf in (doc.get("workers") or {}).items():
         if agent not in ADAPTERS:
             errors.append(f"unknown worker agent {agent!r} (use {', '.join(ADAPTERS)})")

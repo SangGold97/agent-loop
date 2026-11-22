@@ -122,6 +122,17 @@ def main():
         text = f"Claude AI usage limit reached|{int(time.time()) + (600 if late else 1)}"
         emit({"type": "result", "subtype": "success", "is_error": True, "result": text, "session_id": sid})
         return
+    if role == "meta-work" and (m := re.search(r"METAFAIL(\d+)", _spec(gdir))):
+        count = gdir / ".metafail"
+        n = int(count.read_text()) if count.exists() else 0
+        if n < int(m.group(1)):
+            count.write_text(str(n + 1))
+            emit({"type": "result", "subtype": "error", "is_error": True, "result": "API Error: 403 outage"})
+            return
+    # Every meta-work turn of a COMPACT goal that gets to work is compacted once, as Claude Code reports it
+    if role == "meta-work" and "COMPACT" in _spec(gdir):
+        emit({"type": "system", "subtype": "compact_boundary",
+              "compact_metadata": {"trigger": "auto", "pre_tokens": 210000, "post_tokens": 30000}})
     if role == "worker":
         if "[Job " in prompt:  # resumed by the platform with the result of a detached job
             Path(".artifacts/job.txt").write_text(prompt)
@@ -196,7 +207,8 @@ def main():
                 # of its own that has started before the turn ends and must not end with it; the other runs until
                 # the goal closes
                 out = [loop("run", "--", "loop", "run", "--", sys.executable, "-c",
-                            "import os, pathlib, time; pathlib.Path('.artifacts/nested.txt').touch(); time.sleep(3); "
+                            "import os, pathlib, time; pathlib.Path('.artifacts/nested.txt').touch(); "
+                            f"time.sleep({6 if 'DETACHSLOW' in prompt else 3}); "
                             "print('detached job output', os.environ['TMPDIR'])"),
                        loop("run", "--", "sleep", "300")]
                 for _ in range(100):
@@ -283,9 +295,23 @@ def main():
         elif "CHECKIN" in _spec(gdir) and "[Check-in]" in prompt:
             (gdir / ".checkin.txt").write_text(prompt)
             text = loop("done", "--status", "success", stdin="- the job was checked")
+        elif "[Rotation]" in prompt and "ROTLIMIT" in _spec(gdir) and not (gdir / ".rotlimit").exists():
+            # The handoff turn is refused once for a usage limit that resets at once
+            (gdir / ".rotlimit").write_text("")
+            text = f"Claude AI usage limit reached|{int(time.time()) + 1}"
+            emit({"type": "result", "subtype": "success", "is_error": True, "result": text, "session_id": sid})
+            return
+        elif "[Rotation]" in prompt:
+            (gdir / ".rotation.txt").write_text(prompt)
+            (gdir / "plan.md").write_text("# Plan\n\n- [ ] merge the coder's hello.py (handoff)\n")
+            text = "plan.md is up to date for the successor"
+        elif "[Handoff]" in prompt and (m := re.search(r"\[Worker (w-\w+)", prompt)):
+            (gdir / ".handoff.txt").write_text(prompt)
+            text = loop("merge", m.group(1)) + "\n" + loop("done", "--status", "success", stdin="- hello.py exists")
         elif "[Kickoff]" in prompt:
             (gdir / "plan.md").write_text("# Plan\n\n- [ ] create hello.py\n")
-            task = "Create hello.py" + "".join(f" {k}" for k in ("TAMPER", "RAMJOB", "DETACH") if k in _spec(gdir))
+            task = "Create hello.py" + "".join(f" {k}" for k in ("TAMPER", "RAMJOB", "DETACH", "DETACHSLOW")
+                                               if k in _spec(gdir))
             text = loop("spawn", "--agent", "fake", "--role", "coder", "--prompt", task)
         elif "DETACH" in _spec(gdir) and "[Worker" in prompt and "result of j-" not in prompt:
             # The worker left a job running: wait for the digest of the turn the platform starts with its result

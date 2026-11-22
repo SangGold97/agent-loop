@@ -24,7 +24,6 @@ import yaml
 
 from . import agents, digest, gitops, workspace
 from .adapters import ADAPTERS, RunSpec
-from .adapters.base import to_tokens
 from .config import DEFAULTS, PYTHON, home, goal_config, mailbox, state_dir, workspace_config
 from .db import DB
 from .infra import (GPU_STALE_S, SAMPLE_S, Infra, cgroup_dir, cgroup_pids, scope_cpu_s, scope_memory, set_oom_adj,
@@ -36,6 +35,13 @@ log = logging.getLogger("agentloop")
 VERIFY_TIMEOUT_S = 900
 PREFIX = {"meta-work": "mw", "worker": "w", "meta-chat": "mc", "meta-advisor": "ma"}
 LIMIT_SLACK_S = 60  # retry this long after a vendor's announced usage-limit reset
+# A failing meta-work turn is retried after FAIL_RETRY_S x its failure streak; from the third failure in a row the
+# goal waits FAIL_BACKOFF_MIN minutes, doubling up to FAIL_BACKOFF_MAX_MIN, and pauses at FAIL_PAUSE failures
+# (about four hours), since outages such as API or network errors often outlast a few quick retries
+FAIL_RETRY_S = 10
+FAIL_BACKOFF_MIN = 5
+FAIL_BACKOFF_MAX_MIN = 60
+FAIL_PAUSE = 10
 VRAM_SETTLE_S = 10  # a GPU is not policed again this long after a job on it was stopped, while its memory frees
 RAM_SETTLE_S = 5  # likewise for the RAM pool
 RAM_ADMIT = 0.90  # share of the RAM pool in use from which `loop run`, spawn, send and advise wait
@@ -73,6 +79,19 @@ def leftover_note(cmds: tuple[str, ...], whose: str) -> str:
     more = f" (+{len(cmds) - 5} more)" if len(cmds) > 5 else ""
     return (f"[System] Processes still running when {whose} ended were stopped; their results may be "
             "incomplete: " + "; ".join(f"`{c}`" for c in cmds[:5]) + more)
+
+
+# How pending_text announces job results; a turn held for a usage-limit reset may carry them
+JOB_DONE = re.compile(r"The `loop run` job is done with the result of (j-[0-9a-f]+(?:, j-[0-9a-f]+)*)\.")
+
+
+def rotate_count(value) -> int | None:
+    """`rotate_at_compact` as a positive whole number of compactions; empty or invalid means never."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
 
 
 def resumed_task(agent: str, task: str) -> str:
@@ -121,6 +140,8 @@ class Engine:
         self.meta_active: set[tuple[str, str]] = set()
         self.vendor_limits: dict[str, float] = {}  # agent CLI -> when its usage limit resets
         self.waking: set[tuple[str, str]] = set()  # goals whose meta-work waits for a usage-limit reset
+        self.retry_at: dict[tuple[str, str], float] = {}  # goals whose failing meta-work waits to try again
+        self.handing_off: set[str] = set()  # meta-work sessions in their last turn before a rotation
         self.resuming: dict[str, float] = {}  # agent CLI -> the reset its cut-off workers and advisors wait for
         # Each CLI's usage-limit windows as its last turn reported them, kept across restarts; the windows over
         # QUOTA_WARN that running goals were already told about
@@ -319,7 +340,8 @@ class Engine:
             if s["resume_at"] > time.time():  # cut off by a later limit
                 self.wake_limited(agent, s["resume_at"])
                 continue
-            sid, ws, gid, prompt = s["id"], s["ws"], s["goal"], s["resume_prompt"]
+            sid, ws, gid, prompt = s["id"], s["ws"], s["goal"], s["resume_prompt"] or ""
+            woken = JOB_DONE.search(prompt)  # the held turn carries the results of these jobs
             self.db.update("sessions", {"id": sid}, resume_at=None, resume_prompt=None)
             m = self.db.goal(ws, gid)
             if not m or s["status"] in ("running", "queued"):  # gone, or the meta-work sent it again
@@ -336,15 +358,17 @@ class Engine:
                 else:
                     self.check_meta_turns(ws, gid)
             except AgentError as exc:
+                # Job results it was holding exist nowhere else, so they go to the meta-work
+                held = f"\n{prompt}" if woken else ""
                 self.db.push_inbox(ws, gid, "system", {"text": (
                     f"[System] {sid} was not resumed after the {agent} usage limit reset ({exc}); pass its task "
-                    "on again if it is still needed.")})
+                    f"on again if it is still needed.{held}")})
                 self.kick(ws, gid)
                 continue
             if s["kind"] == "worker":
                 self.db.update("sessions", {"id": sid}, status="running")
                 self._count_dispatch(ws, gid)
-                self.spawn(self.worker_turn(sid, prompt), goal=(ws, gid))
+                self.spawn(self.worker_turn(sid, prompt, woken=woken.group(1) if woken else ""), goal=(ws, gid))
             else:
                 self.queue_advice(ws, gid, s, prompt)
 
@@ -1125,6 +1149,14 @@ class Engine:
         woken = ", ".join(j["id"] for j in jobs)
         text = self.pending_text(s, mail, jobs)
         what = " and ".join(w for w, have in (("your message", mail), ("the result of its job", jobs)) if have)
+        # A CLI at its usage limit gets them at the reset (resume_limited), after any task the limit cut off
+        if s["kind"] in ("worker", "meta-advisor") and (until := self.limit_until(s["agent"])) and \
+                (s["kind"] != "worker" or Path(s["cwd"]).exists()):
+            held = s["resume_prompt"]
+            self.db.update("sessions", {"id": sid}, resume_at=max(until, s["resume_at"] or 0),
+                           resume_prompt=f"{held}\n\n{text}" if held else text)
+            self.wake_limited(s["agent"], until)
+            return
         if s["kind"] == "worker":
             try:
                 if not Path(s["cwd"]).exists():
@@ -1205,7 +1237,7 @@ class Engine:
             return None
         if s["kind"] == "meta-work":
             m = self.goal_row(ws, gid)
-            if m["meta_work"] != sid or m["status"] != "running":
+            if m["meta_work"] != sid or m["status"] != "running" or sid in self.handing_off:
                 return None
             items = self.db.q(f"SELECT * FROM inbox WHERE ws=? AND goal=? AND consumed=0 AND deferred=0 AND kind IN "
                               f"({','.join('?' * len(MID_TURN_KINDS))}) ORDER BY id", ws, gid, *MID_TURN_KINDS)
@@ -1345,7 +1377,7 @@ class Engine:
                "LOOP_API": self.api_url, "LOOP_TOKEN": token,
                "LOOP_WS": p, "LOOP_GOAL": gid, "LOOP_GOAL_DIR": gdir, "LOOP_SESSION": sid,
                "LOOP_GUARD_PATTERNS": json.dumps(cfg["guard"]["deny_patterns"] or []),
-               "LOOP_NUDGE": "1" if cfg["goal"].get("inverse_check") else ""}
+               "LOOP_NUDGE": "1" if cfg["goal"].get("inverse_check") else "", "LOOP_TURN": str(n)}
         if sess["kind"] != "meta-chat":  # a GPU is handed to one job at a time, by `loop run --vram`
             env["CUDA_VISIBLE_DEVICES"] = ""
         if not ADAPTERS[sess["agent"]].live:  # its mailbox hook runs while this flag exists (mid-turn delivery)
@@ -1430,7 +1462,7 @@ class Engine:
         status = "stopped" if res.stopped else ("failed" if res.error else "idle")
         cur = self.db.session(sid)
         self.db.update("sessions", {"id": sid}, vendor_id=res.vendor_id or cur["vendor_id"], turns=n,
-                       tokens=cur["tokens"] + res.tokens,
+                       tokens=cur["tokens"] + res.tokens, compactions=(cur["compactions"] or 0) + res.compactions,
                        context=res.context or cur["context"], status=status, updated=time.time())
         self.db.update("turns", {"id": turn_id}, ended=time.time(), status=status, exit_code=res.exit_code,
                        tokens=res.tokens, final=(res.final or res.error) if sess["kind"] == "meta-advisor"
@@ -1497,6 +1529,7 @@ class Engine:
                                                            "Check `loop ls` and continue."})
         self.set_goal(ws, gid, status="running", started=time.time(), final_turn=0, idle_streak=0,
                          fail_streak=0, first_started=m["first_started"] or time.time())
+        self.retry_at.pop((ws, gid), None)
         self.kick(ws, gid)
 
     def schedule_start(self, ws: str, gid: str, minutes: int | None) -> None:
@@ -1571,6 +1604,10 @@ class Engine:
                 if until:
                     self.wake_at(ws, gid, until)
                     return
+                # After repeated failures the goal waits before trying again (meta_turn)
+                if (retry := self.retry_at.get(key, 0)) > time.time():
+                    self.wake_at(ws, gid, retry)
+                    return
                 items = self.db.q("SELECT * FROM inbox WHERE ws=? AND goal=? AND consumed=0 ORDER BY id",
                                   ws, gid)
                 # Items stay in flight (2) until the turn completes, with those it takes while it runs (mid-turn
@@ -1597,17 +1634,24 @@ class Engine:
         p, m = self.wsp(ws), self.goal_row(ws, gid)
         mc = goal_config(p, gid)["goal"]
         orch = self.db.session(m["meta_work"])
-        rotate = to_tokens(mc["meta_work"].get("rotate_at_tokens"))
-        # A vendor session cannot move between CLIs, so a new meta-work agent means a fresh session
-        if orch["agent"] != mc["meta_work"]["agent"] or (rotate and orch["context"] > rotate):
+        rotate = rotate_count(mc["meta_work"].get("rotate_at_compact"))
+        switched = orch["agent"] != mc["meta_work"]["agent"]
+        compacted = orch["compactions"] or 0
+        # A vendor session cannot move between CLIs, so a new meta-work agent means a fresh session; so does a
+        # session compacted `rotate_at_compact` times, once it has written down what its successor needs
+        if switched or (rotate and compacted >= rotate):
+            if not switched and not await self.handoff_turn(ws, gid, orch, compacted):
+                self.requeue(ws, gid)  # its CLI refused the turn for a usage limit: rotate after the reset
+                return False
             # Fresh meta-work session; plan.md carries the state across
             self.db.update("sessions", {"id": orch["id"]}, status="retired")
             orch = self.new_session(ws, gid, "meta-work", "meta-work", mc["meta_work"], p / "meta")
             self.set_goal(ws, gid, meta_work=orch["id"])
+            why = "the human switched the meta-work agent" if switched else \
+                f"it was compacted {compacted} time{'s' * (compacted != 1)}"
             items = [{"kind": "handoff", "payload": json.dumps({"text": (
-                "[Handoff] You are a fresh meta-work session replacing a previous one (its context grew too "
-                "large, or the human switched the meta-work agent). Regain state from plan.md, notes.md and `loop ls`.\n\n"
-                + self.kickoff_text(ws, gid))})}] + items
+                f"[Handoff] You are a fresh meta-work session replacing a previous one ({why}). Regain state from "
+                "plan.md, notes.md and `loop ls`.\n\n" + self.kickoff_text(ws, gid))})}] + items
         # A running agent's pending edit to a human-owned file is not the human's: its own turn end reverts it
         busy = self.db.one("SELECT 1 FROM sessions WHERE ws=? AND status='running'", ws)
         workspace.commit_external(p, protected=not busy)
@@ -1666,18 +1710,60 @@ class Engine:
         if res.stopped:  # a human-stopped turn: keep its events for the next trigger
             self.requeue(ws, gid, deferred=True)
         if res.error and not res.stopped:
-            fields["fail_streak"] = m["fail_streak"] + 1
+            streak = fields["fail_streak"] = m["fail_streak"] + 1
             self.requeue(ws, gid)  # redeliver the same events on the next attempt
-            if fields["fail_streak"] >= 3:
+            if streak >= FAIL_PAUSE:
+                self.retry_at.pop((ws, gid), None)
                 self.db.update("goals", {"ws": ws, "id": gid}, **fields)
                 await self.stop_goal(ws, gid, status="paused")
-                self.publish("alert", ws=ws, goal=gid, text=f"Meta-work failed 3 times: {res.error}")
+                self.publish("alert", ws=ws, goal=gid, text=f"Meta-work failed {streak} times in a row: {res.error}")
                 return end != start
-            await asyncio.sleep(min(60, 10 * fields["fail_streak"]))
+            if streak >= 3:
+                delay = min(FAIL_BACKOFF_MAX_MIN, FAIL_BACKOFF_MIN * 2 ** (streak - 3)) * 60
+                self.retry_at[(ws, gid)] = time.time() + delay
+                self.db.update("goals", {"ws": ws, "id": gid}, **fields)
+                self.publish("alert", ws=ws, goal=gid, text=f"Meta-work failed {streak} times in a row ({res.error}); "
+                                                            f"retrying at {clock(time.time() + delay)}")
+                return end != start
+            await asyncio.sleep(min(60, FAIL_RETRY_S * streak))
         else:
             fields["fail_streak"] = 0
+            self.retry_at.pop((ws, gid), None)
         self.db.update("goals", {"ws": ws, "id": gid}, **fields)
         return end != start
+
+    async def handoff_turn(self, ws: str, gid: str, orch: dict, compacted: int) -> bool:
+        """The last turn of a meta-work session about to be replaced: it brings plan.md up to date for its
+        successor. The turn carries no events and takes none mid-turn. Returns False only when the CLI refused it
+        for a usage limit; whatever else happens in it, the rotation goes on."""
+        p, sid = self.wsp(ws), orch["id"]
+        text = (f"[Rotation] This session has been compacted {compacted} time{'s' * (compacted != 1)}, so the platform "
+                "continues the goal in a fresh meta-work session after this turn. The successor starts from spec.md, "
+                "goal.md, plan.md, notes.md, memory and `loop ls`, with no memory of this session. Bring plan.md up "
+                "to date for it now: the current state and best results, what is in flight and why, the decisions "
+                "pending, and what you would do next. Start no new work in this turn; new events wait for the "
+                "successor.")
+        self.handing_off.add(sid)
+        try:
+            res, n = await self.run_turn(orch, text)
+        except Exception:
+            log.exception("handoff turn failed for %s/%s", ws, gid)
+            return True
+        finally:
+            self.handing_off.discard(sid)
+        workspace.enforce_protected(p)
+        if gitops.int_worktree(p, gid).exists():
+            try:
+                async with self.int_lock(ws, gid):
+                    self.checkpoint(ws, gid, sid, f"{gid} turn {n} (handoff)")
+            except AgentError as exc:
+                log.warning("handoff turn of %s left changes uncommitted: %s", sid, exc)
+        workspace.commit(p, f"meta-work({sid})", f"meta-work({sid}): {gid} turn {n} (handoff)", protected=False)
+        self.set_goal(ws, gid, tokens=self.goal_row(ws, gid)["tokens"] + res.tokens)
+        if res.limited_until:
+            self.vendor_limits[orch["agent"]] = res.limited_until
+            return False
+        return True
 
     async def after_meta_turn(self, ws: str, gid: str, items: list[dict], progressed: bool = False) -> None:
         m = self.goal_row(ws, gid)

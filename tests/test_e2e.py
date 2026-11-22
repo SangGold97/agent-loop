@@ -1108,3 +1108,133 @@ def test_meta_work_job_result_reaches_it_as_an_event(server, monkeypatch):
         assert engine.db.one("SELECT reported FROM jobs WHERE id='j-mw1'")["reported"] == 1
     finally:
         engine.set_goal("mwjob", gid, status="stopped")
+
+
+def test_meta_work_rotates_after_its_compactions(server):
+    client, engine = server
+    client.post("/api/workspaces", json={"name": "rotate"})
+    ws = Path(engine.wsp("rotate"))
+    conf = {**goal_config(), "meta_work": {**FAKE_ROLE, "rotate_at_compact": 1}}
+    bad = client.post("/api/workspaces/rotate/goals", json={
+        "title": "Bad", "spec": "x", "goal": "- x", "config": {**conf, "meta_work": {**FAKE_ROLE, "rotate_at_compact": 0}}})
+    assert bad.status_code == 400 and "rotate_at_compact" in bad.json()["error"]
+    gid = client.post("/api/workspaces/rotate/goals", json={
+        "title": "Rotate", "spec": "Create hello.py COMPACT", "goal": "- hello.py exists", "config": conf}).json()["id"]
+    client.post(f"/api/goals/rotate/{gid}/start")
+    view = wait_for(lambda: (v := client.get(f"/api/goals/rotate/{gid}").json())["row"]["status"]
+                    == "awaiting_review" and v)
+    assert view["row"]["outcome"] == "success"
+    metas = engine.db.q("SELECT * FROM sessions WHERE ws='rotate' AND kind='meta-work' ORDER BY created")
+    assert len(metas) == 2 and metas[0]["status"] == "retired" and metas[0]["compactions"] == 2
+    assert engine.db.goal("rotate", gid)["meta_work"] == metas[1]["id"]
+    gdir = ws / "goals" / gid
+    # The compacted session's last turn wrote plan.md for its successor and took none of the waiting events
+    rotation = (gdir / ".rotation.txt").read_text()
+    assert rotation.startswith("[Rotation] This session has been compacted 1 time, so the platform continues")
+    assert "[Worker" not in rotation and "(handoff)" in (gdir / "plan.md").read_text()
+    # The successor got the handoff, the brief and the event that was waiting
+    handoff = (gdir / ".handoff.txt").read_text()
+    assert handoff.startswith("[Handoff] You are a fresh meta-work session replacing a previous one (it was "
+                              "compacted 1 time).") and "[Kickoff]" in handoff and "[Worker w-" in handoff
+    turns = engine.db.q("SELECT n, status FROM turns WHERE session=? ORDER BY n", metas[0]["id"])
+    assert [t["status"] for t in turns] == ["idle", "idle"]
+    log = subprocess.run(["git", "log", "--format=%s"], cwd=ws, capture_output=True, text=True).stdout
+    assert f"meta-work({metas[0]['id']}): {gid} turn 2 (handoff)" in log
+    # The compaction shows in the session's event log
+    events = [json.loads(line) for line in engine.logs("rotate", metas[0]["id"])[1].read_text().splitlines()]
+    assert {"type": "compacted", "pre": 210000, "post": 30000}.items() <= next(
+        e for e in events if e["type"] == "compacted").items()
+
+
+def test_failing_meta_work_backs_off_and_recovers(server, monkeypatch):
+    client, engine = server
+    monkeypatch.setattr(engine_mod, "FAIL_RETRY_S", 0.05)
+    monkeypatch.setattr(engine_mod, "FAIL_BACKOFF_MIN", 0.02)
+    monkeypatch.setattr(engine_mod, "LIMIT_SLACK_S", 0)
+    seen = []
+    monkeypatch.setattr(engine, "publish", lambda kind, **data: seen.append(data.get("text", "")))
+    client.post("/api/workspaces", json={"name": "backoff"})
+    gid = client.post("/api/workspaces/backoff/goals", json={
+        "title": "Backoff", "spec": "Create hello.py METAFAIL4", "goal": "- hello.py exists",
+        "config": goal_config()}).json()["id"]
+    client.post(f"/api/goals/backoff/{gid}/start")
+    # Four failures in a row (two quick retries, then two waits) and the goal goes on instead of pausing
+    row = wait_for(lambda: (r := engine.db.goal("backoff", gid))["status"] == "awaiting_review" and r)
+    assert row["outcome"] == "success" and row["fail_streak"] == 0 and ("backoff", gid) not in engine.retry_at
+    meta = engine.db.one("SELECT id FROM sessions WHERE ws='backoff' AND kind='meta-work'")["id"]
+    failed = engine.db.q("SELECT n FROM turns WHERE session=? AND status='failed'", meta)
+    assert len(failed) == 4
+    assert [t for t in seen if "retrying at" in t] == [t for t in seen if "failed 3 times" in t or "failed 4 times" in t]
+    assert len([t for t in seen if "retrying at" in t]) == 2
+
+
+def test_failing_meta_work_pauses_after_its_retries(server, monkeypatch):
+    client, engine = server
+    monkeypatch.setattr(engine_mod, "FAIL_RETRY_S", 0.05)
+    monkeypatch.setattr(engine_mod, "FAIL_BACKOFF_MIN", 0.01)
+    monkeypatch.setattr(engine_mod, "FAIL_PAUSE", 4)
+    monkeypatch.setattr(engine_mod, "LIMIT_SLACK_S", 0)
+    client.post("/api/workspaces", json={"name": "pause"})
+    gid = client.post("/api/workspaces/pause/goals", json={
+        "title": "Pause", "spec": "Create hello.py METAFAIL99", "goal": "- hello.py exists",
+        "config": goal_config()}).json()["id"]
+    client.post(f"/api/goals/pause/{gid}/start")
+    row = wait_for(lambda: (r := engine.db.goal("pause", gid))["status"] == "paused" and r)
+    assert row["fail_streak"] == 4 and ("pause", gid) not in engine.retry_at
+    meta = engine.db.one("SELECT id FROM sessions WHERE ws='pause' AND kind='meta-work'")["id"]
+    assert len(engine.db.q("SELECT n FROM turns WHERE session=? AND status='failed'", meta)) == 4
+    client.post(f"/api/goals/pause/{gid}/stop")
+
+
+def test_job_result_waits_for_the_usage_limit_reset(server, monkeypatch):
+    client, engine = server
+    monkeypatch.setattr(engine_mod, "JOB_WAIT_S", 1)  # `loop run` leaves its job to the background at once
+    monkeypatch.setattr(engine_mod, "LIMIT_SLACK_S", 0)
+    client.post("/api/workspaces", json={"name": "jobquota"})
+    ws = Path(engine.wsp("jobquota"))
+    gid = client.post("/api/workspaces/jobquota/goals", json={
+        "title": "Job at the limit", "spec": "Create hello.py DETACHSLOW", "goal": "- hello.py exists",
+        "config": goal_config()}).json()["id"]
+    client.post(f"/api/goals/jobquota/{gid}/start")
+    try:
+        # The worker's first turn ends with its slow job running; then its CLI hits a usage limit
+        wait_for(lambda: engine.db.one("SELECT id FROM inbox WHERE ws='jobquota' AND kind='worker_done'"))
+        engine.vendor_limits["fake"] = time.time() + 8
+        sid = engine.db.one("SELECT id FROM sessions WHERE ws='jobquota' AND kind='worker'")["id"]
+        # The job ends during the limit: its result is held for the reset instead of going to the meta-work
+        held = wait_for(lambda: (s := engine.db.session(sid))["resume_at"] and s, timeout=20)
+        assert held["resume_prompt"].startswith("[System] The `loop run` job is done with the result of j-")
+        wait_for(lambda: client.get(f"/api/goals/jobquota/{gid}").json()["row"]["status"] == "awaiting_review",
+                 timeout=60)
+    finally:
+        engine.vendor_limits.clear()  # the fake CLI serves the other tests
+    # At the reset the platform resumed the worker with it, and told the meta-work what started that turn
+    assert not engine.db.one("SELECT id FROM inbox WHERE ws='jobquota' AND payload LIKE '%was not resumed%'")
+    prompt = (ws / "goals" / gid / "runs" / sid / "t2.prompt.md").read_text()
+    assert prompt.startswith("[System] The `loop run` job is done with the result of j-") and "ended] exit 0" in prompt
+    digests = engine.db.q("SELECT payload FROM inbox WHERE ws='jobquota' AND kind='worker_done' ORDER BY id")
+    assert len(digests) == 2 and "which started this turn" in digests[1]["payload"]
+    assert engine.db.session(sid)["resume_at"] is None
+
+
+def test_rotation_waits_when_the_handoff_turn_hits_a_usage_limit(server, monkeypatch):
+    client, engine = server
+    monkeypatch.setattr(engine_mod, "LIMIT_SLACK_S", 0)
+    client.post("/api/workspaces", json={"name": "rotlimit"})
+    conf = {**goal_config(), "meta_work": {**FAKE_ROLE, "rotate_at_compact": 1}}
+    gid = client.post("/api/workspaces/rotlimit/goals", json={
+        "title": "Rotate later", "spec": "Create hello.py COMPACT ROTLIMIT", "goal": "- hello.py exists",
+        "config": conf}).json()["id"]
+    client.post(f"/api/goals/rotlimit/{gid}/start")
+    try:
+        row = wait_for(lambda: (r := engine.db.goal("rotlimit", gid))["status"] == "awaiting_review" and r)
+    finally:
+        engine.vendor_limits.clear()
+    assert row["outcome"] == "success"
+    metas = engine.db.q("SELECT * FROM sessions WHERE ws='rotlimit' AND kind='meta-work' ORDER BY created")
+    assert len(metas) == 2
+    # The refused handoff turn was given again after the reset, and only then did the session rotate
+    prompts = [json.loads(line) for line in engine.logs("rotlimit", metas[0]["id"])[1].read_text().splitlines()]
+    rotations = [e for e in prompts if e["type"] == "turn" and e["prompt"].startswith("[Rotation]")]
+    assert len(rotations) == 2
+    assert "[Worker w-" in (engine.gdir("rotlimit", gid) / ".handoff.txt").read_text()

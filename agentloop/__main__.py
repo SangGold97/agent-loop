@@ -1,4 +1,4 @@
-"""`agentloop`: admin CLI (serve the platform, create workspaces, smoke-test agent CLIs)."""
+"""`agentloop`: admin CLI (serve the platform, create workspaces, smoke-test agent CLIs, review a goal)."""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +18,9 @@ def main() -> None:
     init.add_argument("--repo", help="git URL or local path to clone (default: empty repo)")
     init.add_argument("--base", help="base branch")
     sub.add_parser("smoke", help="run one tiny turn through each agent CLI")
+    retro = sub.add_parser("retro", help="how a goal ran: tokens, context, limits, jobs, human steps (read-only)")
+    retro.add_argument("workspace")
+    retro.add_argument("goal")
     a = p.parse_args()
 
     if a.cmd == "serve":
@@ -30,6 +33,11 @@ def main() -> None:
     elif a.cmd == "init":
         from .workspace import create_workspace
         print(create_workspace(a.name, a.repo, a.base))
+    elif a.cmd == "retro":
+        from .config import state_dir
+        from .retro import report
+        from .workspace import ws_path
+        print(report(state_dir() / "agentloop.db", ws_path(a.workspace), a.workspace, a.goal))
     elif a.cmd == "smoke":
         from .agents import smoke
         for name in ("claude", "codex"):

@@ -7,6 +7,7 @@ make start / stop / logs                     # same, as the agentloop user servi
 make test                                    # all tests; a scripted fake agent stands in for the CLIs (no API cost)
 .venv/bin/python -m pytest -q tests/test_units.py::test_guard_rules   # a single test
 .venv/bin/agentloop init <name> [--repo URL] # create a workspace; `agentloop smoke` runs one tiny turn per CLI
+.venv/bin/agentloop retro <ws> <goal>        # read-only review of a goal: tokens by kind, context, limits, jobs
 ```
 
 No linter or formatter is configured. The web UI (`agentloop/web/`) is vanilla JS served as is, with no build step.

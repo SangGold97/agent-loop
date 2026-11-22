@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS jobs(
 ADDED_COLUMNS = [("goals", "first_started", "REAL"), ("goals", "base", "TEXT"), ("goals", "pushed", "REAL"),
                  ("goals", "pr", "TEXT"), ("notes", "seq", "INT"), ("jobs", "rc", "INT"),
                  ("sessions", "resume_at", "REAL"), ("sessions", "resume_prompt", "TEXT"),
-                 ("jobs", "prov", "TEXT"), ("jobs", "peak_gb", "REAL"), ("goals", "start_at", "REAL")]
+                 ("jobs", "prov", "TEXT"), ("jobs", "peak_gb", "REAL"), ("goals", "start_at", "REAL"),
+                 ("sessions", "compactions", "INT DEFAULT 0")]
 # Columns no longer kept: the platform does not track spend, and GPUs go to jobs (`loop run --vram`), not sessions
 DROPPED_COLUMNS = [("goals", "cost"), ("sessions", "cost"), ("turns", "cost"), ("sessions", "gpu")]
 

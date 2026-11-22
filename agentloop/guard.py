@@ -6,7 +6,8 @@ the user's Python, workers stay inside their own worktree, and meta sessions cha
 goal's integration worktree (meta-chats not at all), and no session polls running work from inside its turn
 (nor does a worker sleep long). Messages shown to workers name no platform concepts, so a
 worker experiences these as ordinary limits of its environment. Meta sessions also get a one-time reminder
-(`nudge`) to check the premise of an outward `loop` step.
+(`nudge`) to check the premise of an outward `loop` step, and an advisor one to form its own view before it reads
+the meta-work's account.
 """
 from __future__ import annotations
 
@@ -328,27 +329,48 @@ def check(event: dict, env: dict) -> str | None:
 # they rest on; repeating the call proceeds
 NUDGE_CMDS = {"note", "done", "stop"}
 NUDGE_STATE = ".inverse-check"
+# The meta-work's account of the goal, which an advisor reads only after forming its own view
+ACCOUNT = re.compile(r"(?<![\w.-])(plan|notes)\.md\b|\bmeta/memory\b")
+ACCOUNT_NOTE = ("Reminder, not a block: run the same call again to proceed. Before you read the meta-work's account "
+                "(plan.md, notes.md, memory), write down your own reading of the problem from spec.md, goal.md, the "
+                "code and the evidence: how you would decompose it, where the cost sits and what you would try. The "
+                "account can then test your view instead of setting it.")
 
 
-def nudge(event: dict, env: dict) -> str | None:
-    """A one-time reminder before a meta session's `loop note|done|stop`. The key of each reminder is kept in
-    the turn's TMPDIR, so the same call made again proceeds; without a writable TMPDIR there is no reminder."""
-    if env.get("LOOP_NUDGE") != "1" or env.get("LOOP_ROLE") not in ("meta-work", "meta-chat") or \
-            not env.get("LOOP_WS") or not env.get("TMPDIR"):
-        return None
-    tool, inp, _ = parse_call(event)
+def _shell_text(tool: str, inp: dict) -> str | None:
     if tool not in SHELL_TOOLS:
         return None
     cmd = inp.get("command") or inp.get("cmd") or inp.get("CommandLine") or ""
-    cmd = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-    sub = next((words[1] for _, words in simple_commands(strip_heredocs(cmd))
-                if os.path.basename(words[0]) == "loop" and len(words) > 1 and words[1] in NUDGE_CMDS), None)
-    if not sub:
+    return " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+
+
+def nudge(event: dict, env: dict) -> str | None:
+    """A one-time reminder: before a meta session's `loop note|done|stop`, and before an advisor first reads the
+    meta-work's account in the first turn of its consultation. The key of each reminder is kept in the turn's TMPDIR, so the same call made again
+    proceeds; without a writable TMPDIR there is no reminder."""
+    role = env.get("LOOP_ROLE")
+    if not env.get("LOOP_WS") or not env.get("TMPDIR"):
         return None
-    key = f"cmd:{sub}"
-    text = (f"Reminder, not a block: run the same command again to proceed. First name the premise this "
-            f"`loop {sub}` rests on and whether a tool result from this session shows it; if not, check it "
-            f"now or say in the text that it is unchecked (inverse-check skill).")
+    tool, inp, _ = parse_call(event)
+    cmd = _shell_text(tool, inp)
+    if role == "meta-advisor":
+        if env.get("LOOP_TURN", "1") != "1":  # a follow-up builds on the view its consultation formed
+            return None
+        target = cmd if cmd is not None else " ".join(str(inp.get(k) or "") for k in ("file_path", "path", "pattern"))
+        if not ACCOUNT.search(strip_heredocs(target)):
+            return None
+        key, text = "account", ACCOUNT_NOTE
+    elif role in ("meta-work", "meta-chat") and env.get("LOOP_NUDGE") == "1" and cmd is not None:
+        sub = next((words[1] for _, words in simple_commands(strip_heredocs(cmd))
+                    if os.path.basename(words[0]) == "loop" and len(words) > 1 and words[1] in NUDGE_CMDS), None)
+        if not sub:
+            return None
+        key = f"cmd:{sub}"
+        text = (f"Reminder, not a block: run the same command again to proceed. First name the premise this "
+                f"`loop {sub}` rests on and whether a tool result from this session shows it; if not, check it "
+                f"now or say in the text that it is unchecked (inverse-check skill).")
+    else:
+        return None
     # Remind once per key and turn; a state that cannot be read or written means no reminder
     state = Path(env["TMPDIR"]) / NUDGE_STATE
     try:

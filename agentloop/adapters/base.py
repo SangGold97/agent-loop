@@ -3,6 +3,7 @@
 Normalized events emitted while a turn runs:
   init {vendor_id} · text {text} · thinking {text} · tool {name, detail}
   tool_result {text, error, tail?} · usage {context} · error {text}
+  compacted {pre, post}: the CLI compacted the conversation (context tokens before and after)
   message {text}: a message the turn took while it ran (CLIs with live input)
 """
 from __future__ import annotations
@@ -55,6 +56,7 @@ class ParseState:
     limit_reset: float | None = None  # when a usage limit that refused this turn resets, as the CLI reported it
     rest: bool = False  # the CLI has answered everything it was given so far (live input: more may follow)
     replays: int = 0  # messages from stdin the CLI echoed back as it took them (the prompt is the first)
+    compactions: int = 0  # times the CLI compacted the conversation in this turn
 
 
 def epoch(stamp) -> float:

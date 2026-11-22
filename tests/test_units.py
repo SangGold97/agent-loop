@@ -855,3 +855,100 @@ def test_mailbox_hook_formats_and_gate(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(workspace, "AGY_PLUGIN", tmp_path / "plugin")
     mail = json.loads((workspace.agy_plugin() / "hooks.json").read_text())["agentloop-mailbox"]
     assert list(mail) == ["PreInvocation"] and "agentloop.mailbox" in mail["PreInvocation"][0]["command"]
+
+
+def test_claude_counts_compactions():
+    st, ad = ParseState(), ClaudeAdapter()
+    out = ad.parse({"type": "system", "subtype": "compact_boundary",
+                    "compact_metadata": {"trigger": "auto", "pre_tokens": 210000, "post_tokens": 30000}}, st)
+    assert out == [{"type": "compacted", "pre": 210000, "post": 30000}] and st.compactions == 1
+    ad.parse({"type": "system", "subtype": "compact_boundary"}, st)
+    assert st.compactions == 2
+
+
+def test_rotate_at_compact_values(monkeypatch):
+    from agentloop import agents
+    from agentloop.config import DEFAULTS
+    from agentloop.engine import rotate_count
+    assert [rotate_count(v) for v in (5, "3", None, "", 0, -1, "x")] == [5, 3, None, None, None, None, None]
+    monkeypatch.setattr(agents, "load_models", lambda: {})
+    conf = lambda v: {"meta_work": {"agent": "claude", "rotate_at_compact": v}}
+    assert agents.config_errors(conf(5)) == [] and agents.config_errors(conf(None)) == []
+    for bad in (0, "5", 1.5, True):
+        assert "rotate_at_compact" in agents.config_errors(conf(bad))[0], bad
+    # Claude windows are sized by role; the old token threshold is gone
+    d = DEFAULTS["defaults"]
+    assert (d["meta_work"]["autocompact"], d["meta_advisor"]["autocompact"], d["workers"]["claude"]["autocompact"]) \
+        == ("200k", "500k", "250k")
+    assert "rotate_at_tokens" not in d["meta_work"] and d["meta_work"]["rotate_at_compact"] is None
+
+
+def test_guard_advisor_forms_its_own_view_first(tmp_path):
+    env = lambda turn="t1", **extra: {**guard_env(tmp_path, "meta-advisor"), "TMPDIR": str(tmp_path / turn),
+                                      "LOOP_TURN": "1", **extra}
+    sh = lambda cmd: {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(tmp_path / "wt" / "ma-1")}
+    read = lambda path: {"tool_name": "Read", "tool_input": {"file_path": path}, "cwd": str(tmp_path)}
+    # The objective and the code carry no reminder
+    a = env()
+    for call in (sh("cat ../../goals/m1/spec.md ../../goals/m1/goal.md"), read(str(tmp_path / "repo/tools/score.py")),
+                 sh("grep -rn plan_cost tools/"), read(str(tmp_path / "goals/m1/myplan.md"))):
+        assert guard.nudge(call, a) is None, call
+    # The first look at the account gets one reminder per turn, whichever tool makes it; the same call proceeds
+    note = guard.nudge(sh("sed -n 1,80p ../../goals/m1/plan.md"), a)
+    assert note.startswith("Reminder, not a block") and "own reading of the problem" in note
+    assert guard.nudge(sh("sed -n 1,80p ../../goals/m1/plan.md"), a) is None
+    assert guard.nudge(read(str(tmp_path / "meta/memory/dqi-ledger.md")), a) is None
+    assert guard.nudge(read(str(tmp_path / "meta/memory/README.md")), env("t2"))
+    assert guard.nudge({"tool_name": "Grep", "tool_input": {"pattern": "floor", "path": "goals/m1/notes.md"},
+                        "cwd": str(tmp_path)}, env("t3"))
+    # Not in a follow-up turn of the consultation, and not for other roles
+    assert guard.nudge(sh("cat goals/m1/plan.md"), env("t4", LOOP_TURN="2")) is None
+    for role in ("meta-work", "worker", "meta-chat"):
+        e = {**guard_env(tmp_path, role), "TMPDIR": str(tmp_path / f"r-{role}"), "LOOP_NUDGE": "1"}
+        assert guard.nudge(sh("cat goals/m1/plan.md"), e) is None, role
+    # The meta sessions' hook also sees reads, which the reminder needs
+    from agentloop import workspace
+    matcher = json.loads(workspace._template_files()["meta/hooks.json"])["hooks"]["PreToolUse"][0]["matcher"]
+    assert {"Bash", "Read", "Grep"} <= set(matcher.split("|"))
+
+
+def test_retro_report(tmp_path):
+    from agentloop.db import DB
+    from agentloop.retro import family, report
+    db = DB(tmp_path / "state.db")
+    now = time.time()
+    db.x("INSERT INTO goals(ws, id, status, meta_turns, worker_turns) VALUES('w','g','stopped',3,2)")
+    for sid, kind in (("mw-1", "meta-work"), ("mw-2", "meta-work"), ("w-1", "worker")):
+        db.x("INSERT INTO sessions(id, ws, goal, kind, agent) VALUES(?,?,?,?,?)", sid, "w", "g", kind, "claude")
+    for sid, n, status, final in (("mw-1", 1, "idle", "ok"), ("w-1", 1, "failed", "You've hit your 5-hour limit"),
+                                  ("w-1", 2, "idle", "done")):
+        db.x("INSERT INTO turns(session, n, started, ended, status, final) VALUES(?,?,?,?,?,?)",
+             sid, n, now - 3600, now, status, final)
+    db.x("INSERT INTO jobs(id, session, ws, goal, cmd, started, ended, status, rc) VALUES"
+         "('j-1','w-1','w','g','timeout 600 python -m tools.score --dqi x',?,?,'done',0)", now - 600, now)
+    db.x("INSERT INTO jobs(id, session, ws, goal, cmd, started, ended, status, rc) VALUES"
+         "('j-2','w-1','w','g','bash -c ''cd x && D=1; ./build.sh y''',?,?,'done',1)", now - 300, now)
+    db.push_inbox("w", "g", "system", {"text": "[System] w-1 was not resumed with the result of its job (x)"})
+    db.push_inbox("w", "g", "system", {"text": "[System] The human resumed the goal. Check `loop ls` and continue."})
+    db.x("INSERT INTO notes(ws, goal, ts, text, author, status) VALUES('w','g',?,'be bold','human','delivered')", now)
+    logs = tmp_path / "ws" / ".loop" / "sessions"
+    logs.mkdir(parents=True)
+    call = lambda mid, read, write, tools=1: {"type": "assistant", "message": {"id": mid, "usage": {
+        "input_tokens": 10, "cache_read_input_tokens": read, "cache_creation_input_tokens": write, "output_tokens": 1},
+        "content": [{"type": "tool_use", "name": "Bash", "input": {}}] * tools}}
+    lines = [call("a", 0, 120_000), call("a", 0, 120_000), call("b", 120_000, 5_000),
+             {"type": "result", "usage": {"output_tokens": 700}},
+             {"type": "system", "subtype": "compact_boundary", "compact_metadata": {"pre_tokens": 190_000}},
+             call("c", 40_000, 2_000, tools=2), {"type": "result", "usage": {"output_tokens": 300}}]
+    (logs / "mw-1.raw.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\nnot json\n")
+    text = report(tmp_path / "state.db", tmp_path / "ws", "w", "g")
+    meta = next(line for line in text.splitlines() if line.startswith("meta-work |"))
+    # Calls counted once; output from the CLI's totals; one cold start (the first call), one compaction
+    assert meta.split(" | ") == ["meta-work", "2", "1", "0", "3", "160k", "127k", "1k", "81k", "125k", "1 (190k)",
+                                 "1"], meta
+    assert "Meta-work rotations: 1" in text and "1 turns refused" in text and "1 times a session was not resumed" in text
+    assert "Jobs: 2, 1 failed or stopped" in text and "tools.score | 1 | 0" in text and "build.sh | 1 | 1" in text
+    assert "Human: 1 notes (human 1), 0 edits of spec, goal or config, 1 resumes." in text
+    assert [family(c) for c in ("FOO=1 python script.py --x", "nice -n 5 python -m a.b", "(time ./run.sh)")] == \
+        ["script.py", "a.b", "run.sh"]
+    assert report(tmp_path / "state.db", tmp_path / "ws", "w", "nope") == "No goal w/nope."

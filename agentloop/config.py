@@ -15,12 +15,14 @@ PYTHON = sys.executable
 DEFAULTS: dict = {
     "limits": {"max_running_goals": 3, "max_workers_total": 6},
     "defaults": {
-        # Fixed by the human: every meta-work turn and every worker turn uses these settings
+        # Fixed by the human: every meta-work turn and every worker turn uses these settings. Claude windows are
+        # sized by role: the meta-work keeps its state in plan.md, a worker's turn needs more room, and an
+        # advisor's consultation often reads hundreds of thousands of tokens in one turn
         "meta_work": {"agent": "claude", "model": "opus", "effort": "high",
-                      "autocompact": None, "rotate_at_tokens": None, "chrome": False},
-        "meta_advisor": {"agent": "claude", "model": "opus", "effort": "high", "autocompact": None},
+                      "autocompact": "200k", "rotate_at_compact": None, "chrome": False},
+        "meta_advisor": {"agent": "claude", "model": "opus", "effort": "high", "autocompact": "500k"},
         "workers": {
-            "claude": {"enabled": True, "model": "opus", "effort": "high", "autocompact": None},
+            "claude": {"enabled": True, "model": "opus", "effort": "high", "autocompact": "250k"},
             "codex": {"enabled": True, "model": "gpt-6-astra", "effort": "high", "autocompact": None},
             "agy": {"enabled": False, "model": "gemini-4-argon", "effort": "high"},  # no autocompact setting
         },

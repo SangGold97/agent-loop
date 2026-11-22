@@ -21,6 +21,7 @@ make setup          # venv + editable install (needs git, and logged-in `claude`
 make serve          # http://127.0.0.1:8765
 make start          # same, as the background service (make stop / make logs); needs remote/server-finish.sh
 make test           # unit + end-to-end tests (scripted fake agent, no API cost)
+.venv/bin/agentloop retro <workspace> <goal>   # how a goal ran: tokens, context, limits, jobs (read-only)
 ```
 
 Requirements: Linux/WSL with systemd (for the shared RAM pool), Python ≥ 3.10.
@@ -33,7 +34,7 @@ To run it on another machine and use the UI from this one, see [remote/README.md
 |---|---|
 | **Workspace** (`workspaces/<name>/`, own git) | One project: `repo/` (the project, cloned or empty), `meta/` + `worker/` harnesses, `goals/`, `data/`, `wt/` worktrees, and `.venv/`, the Python virtualenv every session of the workspace runs in. Every change is committed with its actor (`human`, `meta-work(<sid>)`, `control-plane`, `meta-chat(<sid>)`). |
 | **Goal** (`goals/<slug>/`) | `spec.md`, `goal.md`, `goal.yaml` (human-owned), `plan.md` (meta-work: the current state, including what was ruled out), `notes.md`, `report.md`, `runs/<worker>/` evidence. The slug of the title is the goal id, also used in its branches `loop/<slug>/*` and its integration worktree `wt/<slug>/`, so a title whose slug is already taken in the workspace is refused. Start and resume run immediately or after a number of minutes (the schedule is kept across a restart and can be cancelled). |
-| **Meta-work** | One meta session per goal, driven by events (kickoff, worker finished, note, goal changed, budget). It does simple work itself in the integration worktree, where the platform commits its changes as `meta-work(<sid>)` (before a spawn, merge or `loop done` and after each turn), and delegates the rest to workers. |
+| **Meta-work** | One meta session per goal, driven by events (kickoff, worker finished, note, goal changed, budget). It does simple work itself in the integration worktree, where the platform commits its changes as `meta-work(<sid>)` (before a spawn, merge or `loop done` and after each turn), and delegates the rest to workers. Claude sessions compact their context at `autocompact` tokens (defaults by role: meta-work 200k, workers 250k, advisor 500k); with `meta_work → rotate_at_compact: n`, a meta-work session compacted n times gets one last turn to bring `plan.md` up to date, taking no events, and the goal goes on in a fresh session that starts from a `[Handoff]` with the brief and the waiting events. |
 | **Meta-chat** | Prompt-by-prompt chat bound to a goal (agent/model/effort chosen per chat); runs commands and tools freely but does not change project code, and steers the goal only through notes you approve. A chat is stored once you send its first message and can be deleted from its bar. |
 | **Meta-advisor** | Consulted through `loop advise`, with agent/model/effort from `goal.yaml → meta_advisor`. Each question starts a new session right away, with its own worktree and branch to prototype in, while the meta-work turn that asked goes on; `loop advise --follow-up <sid>` instead resumes that consultation's session for one more turn on the same question, while `meta_advisor` still names its CLI (model/effort changes apply at once); a consultation still running gets the follow-up mid-turn or as its next turn. Its final text returns to the meta-work inbox as `[Advice]`; the Advisor button beside META-WORK opens its session log, without a chat composer. |
 | **Worker** | A Claude Code, Codex or agy session (the meta-work picks the CLI and role; model/effort come from `goal.yaml` → `workers`), in its own worktree on `loop/<goal>/<role>-<sid>`; accepted work is merged into `loop/<goal>/integration`. It receives the meta-work's prompt as is and a generic `worker/AGENTS.md`, nothing about the platform; `.venv/` and `.artifacts/` stay out of git, and `.artifacts/` is kept in `runs/<sid>/artifacts/`. `loop retire W` removes a finished worker's worktree but keeps its branch and log; a worker without a worktree shows as retired and can no longer be sent, nor can a worker whose CLI the human disabled. |
@@ -49,7 +50,9 @@ To run it on another machine and use the UI from this one, see [remote/README.md
   (or a meta-chat turn that changes the integration worktree) raises an alert.
 - The same guard nudges meta sessions once per turn before `loop note|done|stop` to check the premise the step
   rests on (the `inverse-check` skill every layer has); repeating the call proceeds. The goal option
-  `inverse_check` (config tab, default from `loop.yaml → defaults`) turns it off.
+  `inverse_check` (config tab, default from `loop.yaml → defaults`) turns it off. An advisor is reminded once, in
+  the first turn of a consultation, to write down its own view before it reads the meta-work's account
+  (`plan.md`, `notes.md`, `meta/memory`); for this the meta layer's hook also sees `Read` and `Grep`.
 - Claude sessions connect only the MCP servers in `loop.yaml → mcp_servers` (URLs; default none).
 - Git hooks in the project repo block agent commits to protected branches and any agent push.
 - Agents never touch the base branch. Accepting a goal removes its worktrees and keeps
@@ -75,10 +78,15 @@ To run it on another machine and use the UI from this one, see [remote/README.md
   `max_meta_turns` alongside meta-work turns. On exhaustion the meta-work gets one final turn to close the goal,
   after outstanding advice arrives. With no worker or advisor running, the meta-work is prompted to continue
   after each turn; after three turns in a row that leave the integration branch unchanged, the goal pauses.
+- A failed meta-work turn (an API or network error, a crash) is retried after 10 and 20 s; from the third failure
+  in a row the goal waits 5 minutes, doubling up to an hour, with an alert each time, and pauses at the tenth
+  (about four hours), so an outage does not need a human to resume the goal.
 - A CLI's usage limit is not a failure: the meta-work waits for the announced reset while workers on the other
   CLI keep running, a refused turn is not counted, and spawns on that CLI are refused until the reset. At the
   reset the platform resumes the workers and consultations the limit cut off with the same task, alongside the
-  meta-work, and tells the meta-work when one cannot go on (budget, slots, a disabled CLI).
+  meta-work, and tells the meta-work when one cannot go on (budget, slots, a disabled CLI). A worker or
+  consultation whose `loop run` job ends, or which gets a message, while its CLI is at the limit is resumed with
+  them at the reset too; if it cannot go on then, the job results go to the meta-work.
   The platform records how much of each CLI's usage windows is used after every turn (Claude's
   `rate_limit_event`, Codex's rollout, `agy -p /usage`) and, so that use outside agent-loop counts too, every 10
   minutes and on the Agent CLIs page's refresh button without a model call (`claude -p /usage`, `codex app-server`,

@@ -9,7 +9,7 @@ const S = { workspaces: [], route: {}, goal: null, feeds: {}, infra: null, histo
 const main = document.getElementById('main');
 const AGENTS = ['claude', 'codex', 'agy'];
 const NO_AUTOCOMPACT = ['agy'];  // CLIs without an auto-compact setting
-const FEED_TYPES = ['turn', 'message', 'text', 'tool', 'tool_result', 'thinking', 'turn_end', 'error'];
+const FEED_TYPES = ['turn', 'message', 'text', 'tool', 'tool_result', 'thinking', 'compacted', 'turn_end', 'error'];
 
 // ---------- helpers ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -47,6 +47,14 @@ document.addEventListener('input', e => {
   if (unit) unit.textContent = kUnit(e.target.value);
 });
 // The value of a tokInput as a config string ('1200k'), null when empty; refused below a whole thousand
+// A whole number of times, or null when empty
+function readCount(el, name) {
+  const v = el.value.trim();
+  if (v === '' && !el.validity.badInput) return null;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`${name}: enter a whole number of compactions, or leave it empty`);
+  return n;
+}
 function readTok(el, name) {
   const v = el.value.trim();
   if (v === '' && !el.validity.badInput) return null;
@@ -290,6 +298,7 @@ const CHROME_TIP = 'Claude meta-work only: it gets the Claude in Chrome tools an
 // Shares its row with mid-turn, so the side grid keeps its rows while the Chrome option is hidden
 const chromeHidden = agent => (agent || 'claude') === 'claude' ? '' : 'style="display:none"';
 const MID_TURN_TIP = 'Every agent of the goal: a message to an agent that is working reaches it after its current tool call instead of waiting for its turn to end (worker reports, advice and notes to the meta-work, loop send to a worker, follow-ups to the advisor, your chat messages). Off: messages wait for the turn to end. Takes effect at once.';
+const ROTATE_TIP = 'Meta-work only (Claude): after this many automatic compactions the platform asks the session to bring plan.md up to date, then continues the goal in a fresh session that starts from spec, goal, plan and notes. Empty = never.';
 const INVERSE_CHECK_TIP = 'Meta-work and meta-chat: one reminder per turn, before loop note, done or stop, to check the premise the step rests on; repeating the call proceeds. The inverse-check skill stays available either way. Applies from each session\'s next turn.';
 function configForm(conf, footer = '') {
   const b = conf.budget || {}, mw = conf.meta_work || {}, wk = conf.workers || {};
@@ -303,8 +312,8 @@ function configForm(conf, footer = '') {
       ${AGENTS.map(a => agentRow(`worker:${a}`, { agent: a, ...(wk[a] || {}) }, { title: 'worker', toggle: true, fixedAgent: true })).join('')}
       <div class="hint">The meta-work picks <code>--agent ${AGENTS.join('|')}</code> per worker; model and effort are always taken from here.</div></div>
     <div class="cfg-side">
-      <div class="k" title="start a fresh meta-work session when its context exceeds this many tokens">rotate at</div>
-      ${tokInput('data-rotate title="start a fresh meta-work session when its context exceeds this many thousand tokens; empty = off"', mw.rotate_at_tokens, 'off (e.g. 1200)')}
+      <div class="k" title="${ROTATE_TIP}">rotate after</div>
+      <span class="tok"><input type="number" min="1" step="1" data-rotate value="${mw.rotate_at_compact ?? ''}" placeholder="off (e.g. 5)" title="${ROTATE_TIP}"><span class="unit">compactions</span></span>
       <div class="k">options</div>
       <div class="opt-row"><label class="inline chrome-opt" title="${CHROME_TIP}" ${chromeHidden(mw.agent)}><input type="checkbox" data-chrome ${mw.chrome ? 'checked' : ''}> meta-work uses Claude in Chrome</label>
         <label class="inline" title="${MID_TURN_TIP}"><input type="checkbox" data-mid-turn ${conf.mid_turn ? 'checked' : ''}> mid-turn</label>
@@ -322,7 +331,7 @@ function configForm(conf, footer = '') {
 function readConfigForm(root) {
   const rows = $$('.agent-row[data-key]', root);
   const metaWork = readAgentRow(rows.find(r => r.dataset.key === 'meta_work'));
-  metaWork.rotate_at_tokens = readTok($('[data-rotate]', root), 'rotate at');
+  metaWork.rotate_at_compact = readCount($('[data-rotate]', root), 'rotate after');
   metaWork.chrome = $('[data-chrome]', root).checked && metaWork.agent === 'claude';
   const workers = {};
   rows.filter(r => r.dataset.key.startsWith('worker:')).forEach(r => {
@@ -853,6 +862,7 @@ function tuiEvent(e, who) {
     case 'tool': return `<div class="tl"><span class="dotc">⏺</span><b>${esc(e.name)}</b> ${esc(e.detail || '')}</div>`;
     case 'tool_result': return e.text ? `<div class="tres ${e.error ? 'err' : ''}">⎿ ${esc(firstLines(e.text, 3))}</div>` : '';
     case 'thinking': return `<div class="think">✻ ${esc(firstLine(e.text))}</div>`;
+    case 'compacted': return `<div class="think">✻ context compacted${e.pre ? ` (${toK(e.pre)}k → ${toK(e.post || 0)}k tokens)` : ''}</div>`;
     case 'error': return /--dangerously-bypass-hook-trust/.test(e.text) ? '' : `<div class="fe err">! ${esc(e.text)}</div>`;
     case 'turn_end': return e.status === 'failed' ? `<div class="fe err">! turn ${e.n} failed${e.error ? ': ' + esc(e.error) : ''}</div>` : '';
     default: return '';

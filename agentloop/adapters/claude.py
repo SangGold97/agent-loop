@@ -77,6 +77,10 @@ class ClaudeAdapter(Adapter):
         if kind == "system" and o.get("subtype") == "init":
             st.vendor_id = o.get("session_id") or st.vendor_id
             out.append({"type": "init", "vendor_id": st.vendor_id, "model": o.get("model")})
+        elif kind == "system" and o.get("subtype") == "compact_boundary":
+            meta = o.get("compact_metadata") or {}
+            st.compactions += 1
+            out.append({"type": "compacted", "pre": meta.get("pre_tokens"), "post": meta.get("post_tokens")})
         elif kind == "rate_limit_event":
             # The plan's usage windows, utilization as a fraction: five_hour, seven_day and per-model ones
             info = o.get("rate_limit_info") or {}
