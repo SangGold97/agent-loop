@@ -8,7 +8,8 @@ import subprocess
 
 from .base import Adapter, ParseState, RunSpec, epoch, short, tool_result
 
-TOOL_KEYS = ("CommandLine", "TargetFile", "AbsolutePath", "Url", "Query", "SearchPath", "DirectoryPath", "toolSummary")
+TOOL_KEYS = ("CommandLine", "TargetFile", "AbsolutePath", "Path", "Url", "Query", "SearchPath", "DirectoryPath",
+             "toolSummary")
 
 
 def billed(usage: dict) -> int:

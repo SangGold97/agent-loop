@@ -354,6 +354,11 @@ def test_guard_agy_payload(tmp_path, monkeypatch, capsys):
     assert not guard.check(ev("replace_file_content", TargetFile=str(tmp_path / "wt/w-1/app.py")), w)
     assert guard.check(ev("write_to_file", TargetFile=str(tmp_path / "goals/m1/plan.md")),
                        guard_env(tmp_path, "meta-advisor"))
+    # The Gemini 4 toolset: write_file and edit_file, with the path in `Path`
+    assert guard.check(ev("write_file", Path=str(tmp_path / "loop.yaml"), Content="x", Overwrite="True"), m)
+    assert guard.check(ev("edit_file", Path=str(tmp_path / "repo/app.py"), Target="a", Replacement="b"), w)
+    assert not guard.check(ev("edit_file", Path=str(tmp_path / "wt/w-1/app.py"), Target="a", Replacement="b"), w)
+    assert not guard.check(ev("read_file", Path=str(tmp_path / "loop.yaml")), w)
     # A denial is a JSON decision on stdout, not an exit code
     for key, val in w.items():
         monkeypatch.setenv(key, val)
@@ -424,7 +429,8 @@ def test_agy_plugin_and_worker_text(tmp_path, monkeypatch):
     from agentloop import workspace
     monkeypatch.setattr(workspace, "AGY_PLUGIN", tmp_path / "plugin")
     hooks = json.loads((workspace.agy_plugin() / "hooks.json").read_text())["agentloop-guard"]["PreToolUse"][0]
-    assert "run_command" in hooks["matcher"] and hooks["hooks"][0]["command"].startswith('[ -z "$LOOP_ROLE" ] ||')
+    assert {"run_command", "write_file", "edit_file"} <= set(hooks["matcher"].split("|"))
+    assert hooks["hooks"][0]["command"].startswith('[ -z "$LOOP_ROLE" ] ||')
     ws = tmp_path / "ws"
     (ws / "worker/skills/plot").mkdir(parents=True)
     (ws / "worker/AGENTS.md").write_text("# Environment\n")

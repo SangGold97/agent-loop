@@ -20,7 +20,7 @@ from pathlib import Path
 
 PROTECTED_RE = re.compile(
     r"^(goals/[^/]+/(spec\.md|goal\.md|goal\.yaml)|loop\.yaml|(meta|worker)/hooks\.json)$")
-EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit",
+EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit", "write_file", "edit_file",
               "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit"}
 SHELL_TOOLS = {"Bash", "shell", "exec_command", "local_shell", "run_command"}
 PROTECTED_IN_CMD = re.compile(
@@ -57,7 +57,8 @@ def _patch_paths(text: str) -> list[str]:
 
 def edit_paths(tool: str, inp: dict) -> list[str]:
     if tool in EDIT_TOOLS:
-        return [p for p in (inp.get("file_path"), inp.get("notebook_path"), inp.get("TargetFile")) if p]
+        keys = ("file_path", "notebook_path", "TargetFile", "Path")
+        return [inp[k] for k in keys if inp.get(k)]
     if tool == "apply_patch":
         text = inp.get("command") or inp.get("patch") or inp.get("input") or json.dumps(inp)
         if isinstance(text, list):

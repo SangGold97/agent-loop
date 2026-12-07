@@ -326,7 +326,9 @@ def codex_home(ws: Path, layer: str) -> Path:
 # agy has no per-session settings, so the guard reaches its sessions through a plugin in the user's agy config. Its
 # hook does nothing outside agent-loop sessions (no LOOP_ROLE): the human's own agy runs as before
 AGY_PLUGIN = Path.home() / ".gemini" / "config" / "plugins" / "agentloop"
-AGY_GUARDED = "run_command|write_to_file|replace_file_content|multi_replace_file_content|sed_file|notebook_edit"
+# agy names its file tools by toolset: write_file and edit_file (argument Path) on the Gemini 4 models
+AGY_GUARDED = ("run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|"
+               "sed_file|notebook_edit")
 
 
 def agy_plugin() -> Path:
