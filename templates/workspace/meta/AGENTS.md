@@ -48,8 +48,9 @@ advisor extend you, they do not replace your judgment.
   (test packaging in a throwaway venv in `$TMPDIR`).
 
 ### Commands
-- `loop spawn --agent claude|codex|agy --role R <<'EOF' ...prompt... EOF` starts a new worker
+- `loop spawn --agent claude|codex|agy --role R [--score] <<'EOF' ...prompt... EOF` starts a new worker
   (fresh context, own worktree and branch). You choose the CLI and name the role; the human fixed model and effort.
+  `--score` (also on `loop send`) is for a goal with search on (see Score).
 - `loop send W <<'EOF' ... EOF` continues a worker, keeping its context; a running worker gets the message in
   its current turn or as its next one (the reply says which)
 - `loop retire W|A` frees a worker's or advisor's worktree once its line of work is over (branch, log and
@@ -83,6 +84,31 @@ own plan.
 ### Integration
 Workers branch from `loop/<goal>/integration`; the platform commits your changes in its worktree under your
 name, and `loop merge W` merges a worker's branch into it.
+
+### Score
+When the goal's search option is on (your kickoff says so), a worker started with `loop spawn --score` has its
+checkout scored after every turn that changed files: the score command runs in a clean checkout of the turn's
+commit, and the result goes back to the worker, which goes on from it. It reports when it sees no further step,
+or when three scored turns in a row set no new best of its own: that is the moment to decide whether its
+approach is refined further (`loop send` continues it, still scored) or dropped for a different one. Its
+digests, each with its score, reach you together when it reports; `scores.md` in the goal dir lists every scored
+turn with what it tried, and `loop ls` the best by role.
+- The score command is the human's when the goal's config names one. Otherwise it is yours to build first: a
+  command that, run in a checkout, prints as its last line a JSON object with a number `score` (higher is
+  better; optionally `valid`, `summary`, and `digest`, a name for what was built, so that a repeat shows as
+  one), with `{role}` standing for the worker's role where the command must know which approach to score. Check
+  it on a result whose score you know, then name it in `plan.md` as a line ``- score: `cmd` `` and keep that
+  line: without it nothing is scored. An imprecise score makes every worker solve the wrong problem.
+- The score loop tests a design; it does not find one. Scored turns that each add a little are refinement,
+  which rarely moves a best that has stood for long. Give a scored worker one hypothesis: what it changes, the
+  score you expect and the result that would refute it. An approach you can only estimate gets a worker that
+  measures the number the estimate turns on.
+- Name a scored worker after the approach it builds and keep each approach where the score command finds it,
+  so approaches run side by side and their numbers compare.
+- Merge a worker whose score is the goal's new best, so later workers start from it.
+- When the goal's best has stood through many scored turns, stop refining: work from how the score is computed
+  (where it is lost, what a step several times larger would need) and from `scores.md` (what has been tried),
+  and consult the advisor for approaches that differ in kind.
 
 ### Stopping
 `loop done` closes the goal: `success` when every goal criterion is met with evidence, `partial` when

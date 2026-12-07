@@ -34,6 +34,10 @@ DEFAULTS: dict = {
         "mid_turn": False,
         # Meta sessions get a one-time reminder per turn to check the premise of `loop note|done|stop` (guard.nudge)
         "inverse_check": True,
+        # Search: a worker the meta-work starts with `loop spawn --score` has each turn's checkout scored and goes
+        # on from the score. `score` is the human's command (`{role}`: the worker's role; last output line a JSON
+        # object with a number `score`, higher is better); without one the meta-work names its own in plan.md
+        "search": {"enabled": False, "score": None},
     },
     "infra": {"pool_reserve_gb": 3, "worker_memory_max_gb": None, "vram_reserve_gb": 1},
     "turn_timeout_min": 180,
@@ -47,7 +51,7 @@ DEFAULTS: dict = {
 
 # Goal-level keys that override workspace defaults
 GOAL_KEYS = ("meta_work", "meta_advisor", "workers", "budget", "language", "base_branch", "mid_turn",
-             "inverse_check")
+             "inverse_check", "search")
 
 
 def home() -> Path:

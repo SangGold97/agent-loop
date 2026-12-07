@@ -151,7 +151,9 @@ def create_app(api_url: str) -> FastAPI:
                 "sessions": sessions, "advice": advice,
                 "notes": engine.db.q("SELECT * FROM notes WHERE ws=? AND goal=? ORDER BY id DESC", ws, gid),
                 "verify": digest.verify_commands(files["goal.md"]), "meta_active": (ws, gid) in engine.meta_active,
-                "base": base, "remote": remote, "merged": merged}
+                "base": base, "remote": remote, "merged": merged,
+                "scores": engine.db.q("SELECT session, turn, role, valid, score, what, created FROM scores WHERE ws=? "
+                                      "AND goal=? ORDER BY id", ws, gid)}
 
     @app.delete("/api/goals/{ws}/{gid}")
     async def delete_goal(ws: str, gid: str):
@@ -316,11 +318,12 @@ def create_app(api_url: str) -> FastAPI:
         if cmd in ("spawn", "send", "stop", "merge", "retire", "done", "advise") and caller["kind"] != "meta-work":
             raise AgentError(f"`loop {cmd}` belongs to the meta-work; propose a note with `loop note` instead")
         if cmd == "spawn":
-            text = await engine.spawn_worker(caller, b.get("agent", ""), b.get("role", ""), b.get("prompt", ""))
+            text = await engine.spawn_worker(caller, b.get("agent", ""), b.get("role", ""), b.get("prompt", ""),
+                                             bool(b.get("score")))
         elif cmd == "advise":
             text = engine.advise(caller, b.get("prompt", ""), b.get("follow_up"))
         elif cmd == "send":
-            text = await engine.send_worker(caller, b.get("sid", ""), b.get("prompt", ""))
+            text = await engine.send_worker(caller, b.get("sid", ""), b.get("prompt", ""), bool(b.get("score")))
         elif cmd == "stop":
             text = await engine.stop_worker(caller, b.get("sid", ""))
         elif cmd == "merge":

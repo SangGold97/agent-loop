@@ -33,6 +33,14 @@ from .runner import (Runner, child_env, job_scope_argv, job_unit, jobs_tmp_root,
 
 log = logging.getLogger("agentloop")
 VERIFY_TIMEOUT_S = 900
+SCORE_PATIENCE = 3  # scored turns in a row without a new best of its own after which a worker reports
+# What a scored worker is told: with its task, and with each score of its work
+SCORE_BRIEF = ("\n\n[Score] Each time your turn ends, your checkout as you leave it is scored with `{cmd}` in a clean "
+               "copy, and the result comes back to you to go on from. When you see no further step worth scoring, "
+               "end with a turn that changes no file: its reply is your report.")
+SCORE_GO_ON = ("[Score] Your checkout as your last turn left it: {line}. Your best: {own}; the best overall: {best}. "
+               "Go on from here with the step this result points to. When you see no step likely to beat it, change "
+               "no file and reply with your report.")
 PREFIX = {"meta-work": "mw", "worker": "w", "meta-chat": "mc", "meta-advisor": "ma"}
 LIMIT_SLACK_S = 60  # retry this long after a vendor's announced usage-limit reset
 # A failing meta-work turn is retried after FAIL_RETRY_S x its failure streak; from the third failure in a row the
@@ -176,6 +184,7 @@ class Engine:
         self.job_watched: set[str] = set()  # jobs whose `loop run` still shows them, which reports their end
         # Turns running now (start time, turn number, event log), and how many messages each took while it ran
         self.live_turns: dict[str, dict] = {}
+        self.scoring: dict[str, asyncio.Task] = {}  # worker -> the run of the score command on its turn
         self.mid_turn_got: dict[str, int] = {}
         self.vram_settle: dict[int, float] = {}  # GPU index -> until when it is left alone after a stop
         self.ram_settle = 0.0  # until when the RAM pool is left alone after a stop
@@ -1485,11 +1494,18 @@ class Engine:
         mc = cfg["goal"]
         agents = "\n".join(f"  - `--agent {a}`: {c.get('model') or 'default model'} / effort {c.get('effort') or 'default'}"
                            for a, c in mc["workers"].items() if c.get("enabled", True))
+        score = ""
+        if mc["search"]["enabled"]:
+            cmd = self.score_command(ws, gid)
+            score = ("- Search is on (Score in your AGENTS.md): a worker started with `loop spawn --score` is scored "
+                     "after each turn and goes on from its score. " + (
+                         f"The score command is `{cmd}`.\n" if cmd else
+                         "No score command is set yet: build one first and name it in plan.md.\n"))
         return (f"[Kickoff] Goal \"{mc['title']}\" ({gid}) in workspace {ws}.\n"
                 f"- Project repo: {p / 'repo'} (the human's checkout: read it, do not change it).\n"
                 f"- Worker agents (the human fixed model and effort; you pick the CLI and name the role):\n{agents}\n"
                 f"- Your turns and the workers share a {self.pool_gb()} GB RAM pool; only jobs run with "
-                "`loop run --vram <GB>` see a GPU.\n"
+                "`loop run --vram <GB>` see a GPU.\n" + score +
                 f"- Workspace map: {p / 'PLATFORM.md'}. Cross-goal memory: {p / 'meta' / 'memory'}; read its "
                 "README.md first, then the files that bear on this goal.\n\n" + self.brief_text(ws, gid))
 
@@ -1576,6 +1592,8 @@ class Engine:
         for s in self.db.q("SELECT id, kind FROM sessions WHERE ws=? AND goal=?", ws, gid):
             if s["kind"] in kinds:
                 await self.runner.kill(s["id"], stopped=True)
+            if run := self.scoring.get(s["id"]):
+                run.cancel()
 
     def kick(self, ws: str, gid: str) -> None:
         if (ws, gid) not in self.meta_active:
@@ -1883,7 +1901,7 @@ class Engine:
         cond, args = ("ws=? AND goal=?", (ws, gid)) if gid else ("ws=?", (ws,))
         for table in ("turns", "messages"):
             self.db.x(f"DELETE FROM {table} WHERE session IN (SELECT id FROM sessions WHERE {cond})", *args)
-        for table in ("sessions", "inbox", "notes"):
+        for table in ("sessions", "inbox", "notes", "scores"):
             self.db.x(f"DELETE FROM {table} WHERE {cond}", *args)
         self.db.x(f"DELETE FROM goals WHERE {cond.replace('goal', 'id')}", *args)
 
@@ -2222,11 +2240,12 @@ class Engine:
             raise AgentError(f"goal is {m['status']}")
         return m
 
-    async def spawn_worker(self, caller: dict, agent: str, role: str, prompt: str) -> str:
+    async def spawn_worker(self, caller: dict, agent: str, role: str, prompt: str, score: bool = False) -> str:
         self.require_meta_work(caller)
         ws, gid = caller["ws"], caller["goal"]
         p = self.wsp(ws)
-        workers = goal_config(p, gid)["goal"]["workers"]
+        mc = goal_config(p, gid)["goal"]
+        workers = mc["workers"]
         enabled = [a for a, c in workers.items() if c.get("enabled", True)]
         if agent not in enabled:
             raise AgentError(f"worker agent {agent!r} is not enabled; use --agent {' or '.join(enabled) or '(none)'}")
@@ -2236,6 +2255,7 @@ class Engine:
         role = gitops.slug(role)
         if not prompt.strip():
             raise AgentError("empty prompt")
+        self.check_score(ws, gid, score)
         self.check_dispatch(ws, gid)
         sid = f"w-{secrets.token_hex(3)}"
         # The worker branches from the integration branch, so it must start from the meta-work's own changes too
@@ -2246,11 +2266,15 @@ class Engine:
                                 branch=branch, sid=sid)
         self.db.update("sessions", {"id": sid}, status="running")
         self._count_dispatch(ws, gid)
-        self.spawn(self.worker_turn(sid, prompt), goal=(ws, gid))
+        self.spawn(self.worker_turn(sid, self.scored_prompt(sess, prompt, score)), goal=(ws, gid))
+        # In a goal with search on, an unscored worker is the meta-work's choice: say so once, at the choice
+        hint = " It is not scored (`--score` is for a worker that builds what the score measures)." \
+            if not score and mc["search"]["enabled"] else ""
         return (f"Spawned {sid} (role {role}: {sess['agent']}/{sess['model'] or 'default'}) on branch {branch}; "
-                "it reports as an event when its turn ends.")
+                f"it reports as an event when {'it stops going on from its scores' if score else 'its turn ends'}."
+                + hint)
 
-    async def send_worker(self, caller: dict, sid: str, prompt: str) -> str:
+    async def send_worker(self, caller: dict, sid: str, prompt: str, score: bool = False) -> str:
         self.require_meta_work(caller)
         w = self.own_worker(caller, sid)
         self.check_agent_current(w)
@@ -2259,8 +2283,9 @@ class Engine:
                              f"its branch {w['branch']}")
         if not prompt.strip():
             raise AgentError("empty prompt")
+        self.check_score(caller["ws"], caller["goal"], score)
         if w["status"] == "running":
-            self.post_mail(sid, prompt.strip(), "meta-work")
+            self.post_mail(sid, self.scored_prompt(w, prompt.strip(), score), "meta-work")
             if self.mid_turn(caller["ws"], caller["goal"]):
                 return f"{sid} is running: it gets your message after its current tool call and reports when its " \
                        "turn ends."
@@ -2270,8 +2295,9 @@ class Engine:
         self.check_dispatch(caller["ws"], caller["goal"])
         self.db.update("sessions", {"id": sid}, status="running")
         self._count_dispatch(caller["ws"], caller["goal"])
-        self.spawn(self.worker_turn(sid, prompt), goal=(caller["ws"], caller["goal"]))
-        return f"Sent turn {w['turns'] + 1} to {sid}; it reports as an event when its turn ends."
+        self.spawn(self.worker_turn(sid, self.scored_prompt(w, prompt, score)), goal=(caller["ws"], caller["goal"]))
+        return f"Sent turn {w['turns'] + 1} to {sid}; it reports as an event when " \
+               f"{'it stops going on from its scores' if score or w['score_from'] else 'its turn ends'}."
 
     def check_agent_current(self, s: dict) -> None:
         """Refuse to resume an advisor or worker whose CLI the human config no longer gives that role; a
@@ -2293,14 +2319,168 @@ class Engine:
         m = self.goal_row(ws, gid)
         self.set_goal(ws, gid, worker_turns=m["worker_turns"] + 1, idle_streak=0)
 
+    # ---------- scores (goal option `search`) ----------
+    def score_command(self, ws: str, gid: str) -> str | None:
+        """The goal's score command while its search is on: the human's (`search.score` in the config), else the
+        one the meta-work names in plan.md."""
+        sc = goal_config(self.wsp(ws), gid)["goal"]["search"]
+        if not sc["enabled"]:
+            return None
+        return sc["score"] or digest.score_command((self.gdir(ws, gid) / "plan.md").read_text())
+
+    def check_score(self, ws: str, gid: str, score: bool) -> None:
+        if score and not goal_config(self.wsp(ws), gid)["goal"]["search"]["enabled"]:
+            raise AgentError("--score needs the goal's search option, which the human has not turned on")
+
+    def scored_prompt(self, w: dict, prompt: str, score: bool) -> str:
+        """Mark a worker as scored from its next turn on (`loop spawn|send --score`; it stays so on later sends,
+        each starting its count of turns without a new best afresh); its prompt then says how it is scored."""
+        if not score and not w.get("score_from"):
+            return prompt
+        self.db.update("sessions", {"id": w["id"]}, score_from=w["turns"] + 1)
+        cmd = self.score_command(w["ws"], w["goal"])
+        return prompt + SCORE_BRIEF.format(cmd=cmd.replace("{role}", w["role"])) if score and cmd else prompt
+
+    async def score_turn(self, sid: str, n: int) -> dict | None:
+        """Score turn `n` of a scored worker that ended on its own with files changed since the worker's last
+        score: the goal's score command runs, `{role}` filled in, in a clean checkout of the turn's commit, as a
+        verify command does. The worker keeps its slot meanwhile. Returns the scores row."""
+        s = self.db.session(sid)
+        ws, gid, p = s["ws"], s["goal"], self.wsp(s["ws"])
+        t = self.db.one("SELECT * FROM turns WHERE session=? AND n=?", sid, n)
+        if not s["score_from"] or not t or t["status"] != "idle" or not t["end_commit"] or s["resume_at"] or \
+                not goal_config(p, gid)["goal"]["search"]["enabled"] or \
+                self.goal_row(ws, gid)["status"] != "running" or \
+                self.db.one("SELECT 1 FROM jobs WHERE session=? AND status='running'", sid):
+            return None
+        # Work the worker left since its last score, or since it started
+        last = self.db.one("SELECT sha FROM scores WHERE session=? ORDER BY id DESC LIMIT 1", sid) or \
+            {"sha": self.db.one("SELECT start_commit FROM turns WHERE session=? ORDER BY n LIMIT 1", sid)["start_commit"]}
+        tree = lambda c: gitops.git(Path(s["cwd"]), "rev-parse", f"{c}^{{tree}}", check=False)
+        if tree(t["end_commit"]) == tree(last["sha"]):
+            return None
+        if not (cmd := self.score_command(ws, gid)):
+            raise AgentError("the goal has no score command yet (the human's in its config, or a line "
+                             "`- score: `cmd`` in plan.md)")
+        self.db.update("sessions", {"id": sid}, status="running")
+        self.publish("session_status", ws=ws, goal=gid, session=sid, status="running", turn=n)
+        wt = p / "wt" / f"{sid}-score"
+        try:
+            await asyncio.to_thread(gitops.remove_worktree, p, wt)  # one a restart left behind
+            await asyncio.to_thread(gitops.add_detached_worktree, p, wt.name, t["end_commit"])
+            # A stop of the worker or its goal cancels the run (`stop_worker`, `stop_goal`)
+            self.scoring[sid] = run = asyncio.create_task(self.run_verify(
+                p, wt, sid, cmd.replace("{role}", s["role"]), workspace_config(p)["job_timeout_h"] * 3600,
+                tail=20_000))
+            await asyncio.wait({run})
+        finally:
+            self.scoring.pop(sid, None)
+            await asyncio.to_thread(gitops.remove_worktree, p, wt)
+        if run.cancelled():
+            return None
+        data = digest.score_result(run.result()["out"])
+        kept = {k: str(data[k])[:1500] for k in ("summary", "digest", "error") if data.get(k) is not None}
+        # What was tried, in the worker's words: the first line of its reply
+        what = next((x.strip() for x in (t["final"] or "").splitlines() if x.strip()), "")[:200]
+        rid = self.db.x("INSERT INTO scores(ws, goal, session, turn, role, sha, valid, score, result, what, created) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)", ws, gid, sid, n, s["role"], t["end_commit"],
+                        int("score" in data and bool(data.get("valid", True))), data.get("score"),
+                        json.dumps(kept), what, time.time())
+        self.write_scores(ws, gid)
+        self.publish("scores", ws=ws, goal=gid)
+        return self.db.one("SELECT * FROM scores WHERE id=?", rid)
+
+    def write_scores(self, ws: str, gid: str) -> None:
+        """Keep the goal's ledger of scored turns in `scores.md` of the goal dir: what each tried and what it
+        scored, for the meta-work and an advisor to see what the goal has explored."""
+        rows = self.db.q("SELECT * FROM scores WHERE ws=? AND goal=? ORDER BY id", ws, gid)
+        lines = ["# Scored turns", "", "role | worker | turn | result | what it tried", "---|---|---|---|---"]
+        lines += [f"{r['role']} | {r['session']} | {r['turn']} | {self.score_line(r)} | {r['what'] or ''}".replace(
+            "\n", " ") for r in rows]
+        digest.write_text(self.gdir(ws, gid) / "scores.md", "\n".join(lines) + "\n")
+
+    def stale(self, sid: str) -> int:
+        """Scored turns in a row, since the worker was last sent, that did not beat the worker's own best."""
+        s, best, stale = self.db.session(sid), None, 0
+        for r in self.db.q("SELECT * FROM scores WHERE session=? ORDER BY id", sid):
+            new = r["valid"] and (best is None or r["score"] > best)
+            best = r["score"] if new else best
+            if r["turn"] >= s["score_from"]:
+                stale = 0 if new else stale + 1
+        return stale
+
+    def go_on(self, sid: str, row: dict) -> bool:
+        """Start a scored worker's next turn with its score, unless it is time for the meta-work to decide (its
+        last scored turns set no new best of its own), something else waits for it or its goal has no turn left."""
+        s = self.db.session(sid)
+        ws, gid, m = s["ws"], s["goal"], self.goal_row(s["ws"], s["goal"])
+        try:
+            if self.stale(sid) >= SCORE_PATIENCE or m["status"] != "running" or m["final_turn"] or \
+                    self.exhausted(self.budget(ws, gid)) or any(self.pending(s)):
+                raise AgentError("it reports")
+            self.check_agent_current(s)
+            self.check_limit(s["agent"])
+        except AgentError:
+            return False
+        fmt = lambda r: f"{r['score']:g}" if r else "none valid yet"
+        own = self.db.one("SELECT score FROM scores WHERE session=? AND valid=1 ORDER BY score DESC LIMIT 1", sid)
+        self._count_dispatch(ws, gid)
+        self.spawn(self.worker_turn(sid, SCORE_GO_ON.format(line=self.score_line(row), own=fmt(own),
+                                                            best=fmt(self.best_score(ws, gid)))), goal=(ws, gid))
+        return True
+
+    def best_score(self, ws: str, gid: str) -> dict | None:
+        return self.db.one("SELECT * FROM scores WHERE ws=? AND goal=? AND valid=1 ORDER BY score DESC, id LIMIT 1",
+                           ws, gid)
+
+    def score_line(self, row: dict) -> str:
+        """A scored turn in a line of text, naming an earlier turn that built the same (the same `digest`)."""
+        res = json.loads(row["result"] or "{}")
+        same = res.get("digest") and self.db.one(
+            "SELECT session, turn FROM scores WHERE ws=? AND goal=? AND id<? AND json_extract(result, '$.digest')=? "
+            "ORDER BY id LIMIT 1", row["ws"], row["goal"], row["id"], res["digest"])
+        return digest.score_line(row, same)
+
+    def best_text(self, ws: str, gid: str) -> str:
+        """The goal's best score and for how many scored turns it has stood."""
+        best = self.best_score(ws, gid)
+        if not best:
+            return "none valid yet"
+        since = self.db.one("SELECT COUNT(*) c FROM scores WHERE ws=? AND goal=? AND id>?", ws, gid, best["id"])["c"]
+        return (f"{best['score']:g} ({best['session']} turn {best['turn']}, role {best['role']})"
+                + (f", unchanged for {since} scored turn{'s' * (since != 1)}" if since else ""))
+
+    def score_note(self, row: dict) -> str:
+        """A scored turn for its digest, with the goal's best."""
+        return f"[Score] {self.score_line(row)}. The goal's best: {self.best_text(row['ws'], row['goal'])}."
+
     async def worker_turn(self, sid: str, prompt: str, woken: str = "") -> None:
         sess = self.db.session(sid)
-        ws, gid = sess["ws"], sess["goal"]
+        ws, gid, going = sess["ws"], sess["goal"], False
         try:
             text, n = await self._worker_turn(sess, prompt)
             if woken:
                 text += (f"\n[System] The `loop run` job is done with the result of {woken}, "
                          "which started this turn.")
+            # A scored turn's digest carries its score; while the worker goes on from it, the digest waits for
+            # the one it reports with instead of starting a meta-work turn
+            try:
+                row = await self.score_turn(sid, n)
+            except AgentError as exc:
+                row, text = None, text + f"\n[System] This turn was not scored: {exc}."
+            except Exception as exc:
+                log.exception("scoring %s turn %s failed", sid, n)
+                row, text = None, text + f"\n[System] Scoring this turn failed inside the platform: {exc!r}"
+            if row:
+                text += "\n" + self.score_note(row)
+                if going := self.go_on(sid, row):
+                    text += f" {sid} goes on from it."
+                elif self.stale(sid) >= SCORE_PATIENCE:
+                    text += f" {sid} reports: {SCORE_PATIENCE} scored turns in a row set no new best of its own."
+            # The slot it kept while it was scored frees, unless it goes on
+            if not going and self.db.session(sid)["status"] == "running":
+                self.db.update("sessions", {"id": sid}, status="idle")
+                self.publish("session_status", ws=ws, goal=gid, session=sid, status="idle", turn=n)
         except Exception as exc:
             # Any platform failure must still reach the meta-work, or the goal stalls on a phantom worker
             log.exception("worker turn failed for %s", sid)
@@ -2313,7 +2493,7 @@ class Engine:
                     f"{cur['cwd']} is intact; retry with `loop send {sid}` or spawn a new worker.")
         # A turn the platform resumes after a usage limit leaves the meta-work nothing to do yet
         self.db.push_inbox(ws, gid, "worker_done", {"text": text, "sid": sid, "turn": n},
-                           deferred=bool(self.db.session(sid)["resume_at"]))
+                           deferred=going or bool(self.db.session(sid)["resume_at"]))
         self.wake_for_jobs(sid)  # detached jobs that ended during the turn
         self.check_budget(ws, gid)
         self.kick(ws, gid)
@@ -2374,6 +2554,9 @@ class Engine:
         jobs = self.stop_jobs(f"stopped with {sid}", session=sid) if w else []
         self.db.x("UPDATE mail SET status='dropped' WHERE session=? AND status='pending'", sid)
         also = f" Stopped its jobs {', '.join(jobs)}." if jobs else ""
+        if w and (run := self.scoring.get(sid)):  # being scored: it reports at once instead of going on
+            run.cancel()
+            return f"Stopped the scoring of {sid}'s last turn; its report follows.{also}"
         if not w or not self.runner.running(sid):
             return f"{sid} is not running.{also}"
         await self.runner.kill(sid, stopped=True)
@@ -2426,9 +2609,11 @@ class Engine:
         return "retired" if w["status"] != "running" and not Path(w["cwd"]).exists() else w["status"]
 
     @staticmethod
-    async def run_verify(p: Path, wt: Path, sid: str, cmd: str) -> dict:
-        """Run one verify command as a turn runs: in the workspace venv, without a GPU, with a TMPDIR of its own
-        and in a scope of the RAM pool. Whatever it leaves running is stopped once it ends."""
+    async def run_verify(p: Path, wt: Path, sid: str, cmd: str, timeout_s: float = VERIFY_TIMEOUT_S,
+                         tail: int = 1500) -> dict:
+        """Run one verify or score command as a turn runs: in the workspace venv, without a GPU, with a TMPDIR of
+        its own and in a scope of the RAM pool. Whatever it leaves running is stopped once it ends. Returns its
+        exit code and the last `tail` characters of its output."""
         stamp = int(time.time() * 1000)
         tmp = scratch_root() / f"{sid}-verify-{stamp}"
         (tmp / "t").mkdir(parents=True)
@@ -2445,10 +2630,10 @@ class Engine:
                     *argv, cwd=wt, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=fh,
                     stderr=asyncio.subprocess.STDOUT, start_new_session=True)
             try:
-                await asyncio.wait_for(proc.wait(), VERIFY_TIMEOUT_S)
-                out = (tmp / "out").read_bytes()[-6000:].decode(errors="replace")[-1500:]
+                await asyncio.wait_for(proc.wait(), timeout_s)
+                out = (tmp / "out").read_bytes()[-4 * tail:].decode(errors="replace")[-tail:]
             except asyncio.TimeoutError:
-                out = f"timeout after {VERIFY_TIMEOUT_S // 60} min"
+                out = f"timeout after {timeout_s / 60:.0f} min"
         finally:
             # The scope holds the whole tree, even what left the process group; without systemd the group goes
             if unit:
@@ -2505,6 +2690,14 @@ class Engine:
             out += ["", "Running jobs (`loop run`): id | session | running for | command"]
             out += [f"{j['id']} | {j['session']} | {(time.time() - j['started']) / 3600:.1f} h | `{j['cmd'][:120]}`"
                     for j in jobs]
+        # The goal's scores by role, best first: where each approach stands
+        roles = self.db.q("SELECT role, COUNT(*) n, MAX(CASE WHEN valid=1 THEN score END) top FROM scores "
+                          "WHERE ws=? AND goal=? GROUP BY role ORDER BY top IS NULL, top DESC", caller["ws"],
+                          caller["goal"])
+        if roles:
+            out += ["", f"Scores (every scored turn: {self.gdir(caller['ws'], caller['goal']) / 'scores.md'}): the "
+                        f"best is {self.best_text(caller['ws'], caller['goal'])}; by role: " + " · ".join(
+                f"{r['role']} {'–' if r['top'] is None else format(r['top'], 'g')} ({r['n']} scored)" for r in roles)]
         return "\n".join(out)
 
     def show_text(self, caller: dict, sid: str, turn: int | None, full: bool, with_log: bool = False) -> str:

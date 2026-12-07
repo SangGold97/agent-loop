@@ -87,6 +87,14 @@ def add_worker_worktree(ws: Path, gid: str, sid: str, role: str) -> tuple[Path, 
     return wt, branch
 
 
+def add_detached_worktree(ws: Path, name: str, commit: str) -> Path:
+    """A checkout of `commit` on no branch at `wt/<name>`, for a run that leaves nothing behind."""
+    wt = ws / "wt" / name
+    git(ws / "repo", "worktree", "prune")  # forget one whose directory is gone, or the path is refused
+    git(ws / "repo", "worktree", "add", "--detach", str(wt), commit)
+    return wt
+
+
 def ensure_excluded(repo: Path, patterns: tuple[str, ...]) -> None:
     """Keep patterns out of every snapshot via the shared, never-committed info/exclude of the repo."""
     path = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "info" / "exclude"

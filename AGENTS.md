@@ -44,6 +44,14 @@ sessions, merges their work and closes the goal; the human steers from the web U
   reply becomes a digest (`digest.py`) pushed to the inbox. `loop merge` merges into
   `loop/<goal>/integration`, checked out at `wt/<goal>` (`gitops.py`). The meta-work may also change code
   there; `Engine.checkpoint` commits those changes before a spawn, merge or `loop done` and after each turn.
+- **Search** (`goal.yaml → search`, a goal option like `mid_turn`): a worker the meta-work marks with
+  `loop spawn|send --score` (`sessions.score_from`) has each turn that ended on its own with files changed since
+  its last score scored (`Engine.score_turn`: `run_verify` in a detached checkout `wt/<sid>-score`, a row in
+  `scores`, the ledger `goals/<goal>/scores.md`). The command is `search.score`, else the `- score:` line of
+  plan.md (`Engine.score_command`). The worker keeps its slot and goes on from each score (`Engine.go_on`) until
+  `SCORE_PATIENCE` scored turns in a row set no new best of its own (`Engine.stale`). Each scored turn's digest
+  carries its score (`Engine.score_note`); while the worker goes on, it is pushed deferred, so the meta-work gets
+  them all with the digest the worker reports with.
 - **Jobs**: `loop run` runs its helper as a user service outside the turn's scope (`jobs`
   table); `Engine.wake_for_jobs` delivers the result as a worker turn or a meta-work event.
 - **Usage limits**: a turn the CLI refuses for its usage limit is not counted. At the reset, `wake_at` resumes the
@@ -62,7 +70,7 @@ sessions, merges their work and closes the goal; the human steers from the web U
   human-owned files.
 - **Config layering** (`config.py`): `DEFAULTS` < workspace `loop.yaml` < goal `goal.yaml` (only `GOAL_KEYS`).
 - **Prompts sent to agents** live in code as well as templates: `Engine.kickoff_text`, `mode_text`,
-  `language_rule`, the inbox messages pushed in `engine.py` (`[System]`, `[Budget exhausted]`, `[Handoff]`),
+  `language_rule`, the inbox messages pushed in `engine.py` (`[System]`, `[Budget exhausted]`, `[Handoff]`) and its `SCORE_*` texts,
   `digest.envelope`, and the `loop` help text in `cli.py`. `Engine.brief_text` quotes spec.md and goal.md in the
   kickoff, handoff, restart message and after a human edit of spec or goal.
 

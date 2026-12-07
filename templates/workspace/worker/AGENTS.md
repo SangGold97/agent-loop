@@ -5,6 +5,9 @@
   one or install into the user or system Python. Run the project from your checkout instead of installing it
   there; to test packaging, use a throwaway venv in `$TMPDIR`.
 - Scratch work goes in `$TMPDIR`, which is emptied when your turn ends.
+- Every tool call re-reads your whole context, so the number of calls is most of what a turn costs. Once you
+  know the next steps (edit, build, measure, compare; a sweep over values), put them in one script that prints
+  the few numbers you need and keeps the rest in a file.
 - Run any command that may take over 2 minutes as `loop run -- <cmd>`, whatever it is: a build, a scan, a
   sweep, a scoring run or a search counts as much as training. If you would give a command a timeout over
   2 minutes, or cannot tell how long it will take, run it this way; a job that ends within 90 seconds still

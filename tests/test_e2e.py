@@ -18,6 +18,7 @@ from agentloop.engine import AgentError
 from agentloop.runner import jobs_tmp_root, scratch_root, systemd_available
 
 from conftest import wait_for
+from fake_agent import SCORE_CMD
 
 FAKE_ROLE = {"agent": "fake", "model": None, "effort": None, "autocompact": None}
 
@@ -122,6 +123,83 @@ def test_retired_worker_keeps_branch_and_log_but_cannot_be_sent(server):
     assert not Path(w["cwd"]).exists() and (ws / "goals" / gid / "runs" / w["id"] / "artifacts" / "prompt.txt").exists()
     assert subprocess.run(["git", "rev-parse", "--verify", "-q", w["branch"]], cwd=ws / "repo").returncode == 0
     assert client.post(f"/api/goals/retire/{gid}/accept").status_code == 200
+
+
+def search_config(score=None):
+    return {**goal_config(), "search": {"enabled": True, "score": score}}
+
+
+def test_scored_worker_goes_on_from_each_score_and_reports_once(server):
+    client, engine = server
+    client.post("/api/workspaces", json={"name": "score"})
+    ws = Path(engine.wsp("score"))
+    new = lambda spec, config: client.post("/api/workspaces/score/goals", json={
+        "title": spec, "spec": spec, "goal": "- value as high as it gets", "config": config}).json()["id"]
+    # Scored workers belong to a goal whose search the human turned on
+    with pytest.raises(AgentError, match="needs the goal's search option"):
+        engine.check_score("score", new("Unscored", goal_config()), True)
+    gid = new("Raise the value SCORE", search_config(SCORE_CMD))
+    client.post(f"/api/goals/score/{gid}/start")
+    view = wait_for(lambda: (v := client.get(f"/api/goals/score/{gid}").json())["row"]["status"]
+                    == "awaiting_review" and v)
+    w = next(s for s in view["sessions"] if s["kind"] == "worker")
+    # Two turns changed the value and were scored in a clean checkout; the third changed nothing and reported
+    assert [(x["turn"], x["score"], x["valid"], x["role"], x["what"]) for x in view["scores"]] == \
+        [(1, 1, 1, "a", "**Result:** value 1"), (2, 2, 1, "a", "**Result:** value 2")]
+    assert w["turns"] == 3 and w["merged"] and view["row"]["meta_turns"] == 2
+    run, gdir = ws / "goals" / gid / "runs" / w["id"], ws / "goals" / gid
+    assert "[Score] Each time your turn ends" in (run / "t1.prompt.md").read_text() and \
+        "lines/a/value.txt" in (run / "t1.prompt.md").read_text()
+    assert (run / "t2.prompt.md").read_text().startswith(
+        "[Score] Your checkout as your last turn left it: score 1: value 1. Your best: 1; the best overall: 1.")
+    # The meta-work heard of the worker once, with the digest of every turn and each turn's score
+    assert "Search is on" in (gdir / ".kickoff.txt").read_text() and "The score command is `python3" in \
+        (gdir / ".kickoff.txt").read_text()
+    digests, ls = (gdir / ".digest.txt").read_text().split("\n---\n")
+    assert [f"turn {n}]" in digests for n in (1, 2, 3)] == [True] * 3
+    assert f"[Score] score 2: value 2. The goal's best: 2 ({w['id']} turn 2, role a). {w['id']} goes on" in digests
+    assert f"scores.md): the best is 2 ({w['id']} turn 2, role a); by role: a 2 (2 scored)" in ls
+    # The ledger of scored turns says what each tried
+    assert f"a | {w['id']} | 2 | score 2: value 2 | **Result:** value 2" in (gdir / "scores.md").read_text()
+    assert not (ws / "wt" / f"{w['id']}-score").exists()
+
+
+def test_scored_worker_reports_when_its_scores_stop_improving(server):
+    client, engine = server
+    client.post("/api/workspaces", json={"name": "stall"})
+    ws = Path(engine.wsp("stall"))
+    # No score command from the human: the meta-work names its own in plan.md, among prose about the score
+    gid = client.post("/api/workspaces/stall/goals", json={
+        "title": "Stall", "spec": "Raise the value SCORE STALL", "goal": "- value as high as it gets",
+        "config": search_config()}).json()["id"]
+    client.post(f"/api/goals/stall/{gid}/start")
+    view = wait_for(lambda: (v := client.get(f"/api/goals/stall/{gid}").json())["row"]["status"]
+                    == "awaiting_review" and v)
+    w = next(s for s in view["sessions"] if s["kind"] == "worker")
+    # Its first turn set its best; three more scored lower, and the choice went back to the meta-work
+    assert [x["score"] for x in view["scores"]] == [5, 4, 3, 2] and w["turns"] == 4
+    gdir = ws / "goals" / gid
+    assert "No score command is set yet" in (gdir / ".kickoff.txt").read_text()
+    digests = (gdir / ".digest.txt").read_text()
+    assert f"The goal's best: 5 ({w['id']} turn 1, role a), unchanged for 3 scored turns. {w['id']} reports: 3 " \
+           "scored turns in a row set no new best of its own." in digests
+
+
+def test_stopping_a_scored_worker_stops_its_score(server):
+    client, engine = server
+    client.post("/api/workspaces", json={"name": "scorestop"})
+    gid = client.post("/api/workspaces/scorestop/goals", json={
+        "title": "Stop", "spec": "Raise the value SCORE", "goal": "- value as high as it gets",
+        "config": search_config("sleep 60; echo '{\"score\": 1}'")}).json()["id"]
+    client.post(f"/api/goals/scorestop/{gid}/start")
+    sid = wait_for(lambda: next(iter(engine.scoring), None))
+    started = time.time()
+    assert client.post(f"/api/sessions/{sid}/stop").json()["text"].startswith(f"Stopped the scoring of {sid}")
+    # Its report reaches the meta-work at once, without a score, and its slot is free again
+    view = wait_for(lambda: (v := client.get(f"/api/goals/scorestop/{gid}").json())["row"]["status"]
+                    == "awaiting_review" and v)
+    w = next(x for x in view["sessions"] if x["kind"] == "worker")
+    assert time.time() - started < 30 and view["scores"] == [] and w["turns"] == 1 and w["status"] == "idle"
 
 
 def test_worker_edit_to_human_file_is_reverted(server):

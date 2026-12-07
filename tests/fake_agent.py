@@ -21,6 +21,11 @@ def loop(*args, stdin=None):
     return (out.stdout + out.stderr).strip()
 
 
+# Scores a worker's checkout: the number in the value file of its role
+SCORE_CMD = ("python3 -c \"import json, pathlib; v = float(pathlib.Path('lines/{role}/value.txt').read_text()); "
+             "print('scoring'); print(json.dumps({'score': v, 'summary': 'value %g' % v, 'digest': str(v)}))\"")
+
+
 def _spec(gdir):
     return (gdir / "spec.md").read_text() if (gdir / "spec.md").exists() else ""
 
@@ -137,6 +142,14 @@ def main():
         if "[Job " in prompt:  # resumed by the platform with the result of a detached job
             Path(".artifacts/job.txt").write_text(prompt)
             text = "**Result:** read the job result"
+        elif "SCORE" in prompt or prompt.startswith("[Score]"):
+            # Goes on from each score: raises the value its score command reads twice and then changes nothing,
+            # or (STALL) lowers it turn after turn
+            n, stall = int(os.environ["LOOP_TURN"]), "STALL" in _spec(gdir)
+            if stall or n < 3:
+                Path("lines/a").mkdir(parents=True, exist_ok=True)
+                Path("lines/a/value.txt").write_text(str(6 - n if stall else n))
+            text = f"**Result:** value {6 - n if stall else min(n, 2)}"
         elif "FAIL" in prompt:
             Path("broken.txt").write_text("partial\n")
             text = "**Result:** failed on purpose\n**Issues:** simulated failure"
@@ -308,6 +321,14 @@ def main():
         elif "[Handoff]" in prompt and (m := re.search(r"\[Worker (w-\w+)", prompt)):
             (gdir / ".handoff.txt").write_text(prompt)
             text = loop("merge", m.group(1)) + "\n" + loop("done", "--status", "success", stdin="- hello.py exists")
+        elif "SCORE" in _spec(gdir) and "[Kickoff]" in prompt:
+            (gdir / ".kickoff.txt").write_text(prompt)
+            if "STALL" in _spec(gdir):  # the human set no score command: the meta-work names its own in plan.md
+                (gdir / "plan.md").write_text(f"# Plan\n\n- the score so far: none\n- score: `{SCORE_CMD}`\n")
+            text = loop("spawn", "--agent", "fake", "--role", "a", "--score", "--prompt", "Raise the value SCORE")
+        elif "SCORE" in _spec(gdir) and (m := re.search(r"\[Worker (w-\w+)", prompt)):
+            (gdir / ".digest.txt").write_text(prompt + "\n---\n" + loop("ls"))
+            text = loop("merge", m.group(1)) + "\n" + loop("done", "--status", "success", stdin="- value 2")
         elif "[Kickoff]" in prompt:
             (gdir / "plan.md").write_text("# Plan\n\n- [ ] create hello.py\n")
             task = "Create hello.py" + "".join(f" {k}" for k in ("TAMPER", "RAMJOB", "DETACH", "DETACHSLOW")

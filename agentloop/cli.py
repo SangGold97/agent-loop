@@ -16,11 +16,11 @@ import urllib.request
 from pathlib import Path
 
 HELP = """Commands for meta-agents (run `loop <command> -h` for options):
-  spawn   start a new worker session           loop spawn --agent claude --role coder <<'EOF' ... EOF
+  spawn   start a new worker session           loop spawn --agent claude --role coder [--score] <<'EOF' ... EOF
   send    continue a worker (also a running one) loop send w-1a2b3c <<'EOF' ... EOF
   advise  request advice; the reply arrives as an event   loop advise [--follow-up ma-1a2b3c] <<'EOF' ... EOF
   stop    stop a running worker (and its jobs), or one job   loop stop w-1a2b3c | loop stop j-4d5e6f
-  ls      list this goal's workers
+  ls      list this goal's workers, its jobs and its scores
   show    worker details / a turn's evidence   loop show w-1a2b3c --turn 2 [--full] [--log]
   merge   merge a worker's or advisor's branch into loop/<goal>/integration
   retire  remove a finished worker's worktree to free disk; its branch stays   loop retire w-1a2b3c
@@ -210,6 +210,10 @@ def main(argv: list[str] | None = None) -> None:
         elif name == "advise":
             sparser.add_argument("--follow-up", dest="follow_up", metavar="SID",
                                  help="continue an earlier consultation on the same question")
+        if name != "advise":
+            sparser.add_argument("--score", action="store_true",
+                                 help="in a goal with search on: score the worker's checkout after each turn and "
+                                      "let it go on from the score until it reports")
         sparser.add_argument("--prompt")
         sparser.add_argument("--prompt-file", dest="prompt_file")
     for name in ("stop", "merge", "retire"):
@@ -249,7 +253,7 @@ def main(argv: list[str] | None = None) -> None:
         # Inside a job (its helper sets LOOP_JOB) a `loop run` runs in place, as part of that job
         sys.exit((run_job if os.environ.get("LOOP_JOB") else start_job)(a.vram, a.wait, cmd))
     if a.cmd in ("spawn", "send", "advise"):
-        payload = {"prompt": text_arg(a, "prompt")}
+        payload = {"prompt": text_arg(a, "prompt"), "score": getattr(a, "score", False)}
         if a.cmd == "spawn":
             payload.update({"agent": a.agent, "role": a.role})
         elif a.cmd == "send":

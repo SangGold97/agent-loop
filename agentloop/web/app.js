@@ -281,6 +281,7 @@ function wireAgentRows(root, onChange) {
       }
       if (f === 'enabled') row.classList.toggle('off', !e.target.checked);
     }
+    if (e.target.dataset.search !== undefined) $('[data-score]', root).disabled = !e.target.checked;
     onChange?.();
   });
   root.addEventListener('input', () => onChange?.());
@@ -299,6 +300,8 @@ const CHROME_TIP = 'Claude meta-work only: it gets the Claude in Chrome tools an
 const chromeHidden = agent => (agent || 'claude') === 'claude' ? '' : 'style="display:none"';
 const MID_TURN_TIP = 'Every agent of the goal: a message to an agent that is working reaches it after its current tool call instead of waiting for its turn to end (worker reports, advice and notes to the meta-work, loop send to a worker, follow-ups to the advisor, your chat messages). Off: messages wait for the turn to end. Takes effect at once.';
 const ROTATE_TIP = 'Meta-work only (Claude): after this many automatic compactions the platform asks the session to bring plan.md up to date, then continues the goal in a fresh session that starts from spec, goal, plan and notes. Empty = never.';
+const SEARCH_TIP = 'For a goal with a number to raise. The meta-work starts workers with loop spawn --score: after each turn the platform scores the worker\'s checkout in a clean copy, gives it the result to go on from, and keeps every scored turn in scores.md. Off: workers run one turn per prompt and report.';
+const SCORE_TIP = 'Run in a clean checkout of a scored worker\'s turn; its last output line is a JSON object with a number score (higher is better; valid, summary and digest are optional). {role} is replaced by the worker\'s role. Empty: the meta-work builds a score command first and names it in plan.md.';
 const INVERSE_CHECK_TIP = 'Meta-work and meta-chat: one reminder per turn, before loop note, done or stop, to check the premise the step rests on; repeating the call proceeds. The inverse-check skill stays available either way. Applies from each session\'s next turn.';
 function configForm(conf, footer = '') {
   const b = conf.budget || {}, mw = conf.meta_work || {}, wk = conf.workers || {};
@@ -317,7 +320,10 @@ function configForm(conf, footer = '') {
       <div class="k">options</div>
       <div class="opt-row"><label class="inline chrome-opt" title="${CHROME_TIP}" ${chromeHidden(mw.agent)}><input type="checkbox" data-chrome ${mw.chrome ? 'checked' : ''}> meta-work uses Claude in Chrome</label>
         <label class="inline" title="${MID_TURN_TIP}"><input type="checkbox" data-mid-turn ${conf.mid_turn ? 'checked' : ''}> mid-turn</label>
-        <label class="inline" title="${INVERSE_CHECK_TIP}"><input type="checkbox" data-inverse-check ${(conf.inverse_check ?? true) ? 'checked' : ''}> inverse-check</label></div>
+        <label class="inline" title="${INVERSE_CHECK_TIP}"><input type="checkbox" data-inverse-check ${(conf.inverse_check ?? true) ? 'checked' : ''}> inverse-check</label>
+        <label class="inline" title="${SEARCH_TIP}"><input type="checkbox" data-search ${conf.search?.enabled ? 'checked' : ''}> search</label></div>
+      <div class="k" title="${SCORE_TIP}">score command</div>
+      <input type="text" data-score value="${esc(conf.search?.score ?? '')}" ${conf.search?.enabled ? '' : 'disabled'} placeholder="search only · empty = the meta-work names one in plan.md" title="${SCORE_TIP}">
       <div class="k">budget</div><div class="budget-row">${num('max_concurrent_workers', b.max_concurrent_workers, 'workers', 'concurrent workers')}
         ${num('max_worker_turns', b.max_worker_turns, 'worker turns', 'worker turns in total')}${num('max_meta_turns', b.max_meta_turns, 'meta turns', 'meta-work + advisor turns in total')}</div>
       <div class="k">language</div><select data-lang title="for plan, report, advice and chat replies to you; meta-work and workers talk to each other in English">${['English', 'Vietnamese'].concat(
@@ -344,7 +350,8 @@ function readConfigForm(root) {
   return { meta_work: metaWork, meta_advisor: readAgentRow(rows.find(r => r.dataset.key === 'meta_advisor')),
     workers, budget, language: $('[data-lang]', root).value,
     base_branch: $('[data-base]', root).value.trim() || null, mid_turn: $('[data-mid-turn]', root).checked,
-    inverse_check: $('[data-inverse-check]', root).checked };
+    inverse_check: $('[data-inverse-check]', root).checked,
+    search: { enabled: $('[data-search]', root).checked, score: $('[data-score]', root).value.trim() || null } };
 }
 
 // ---------- sidebar & routing ----------
@@ -736,7 +743,7 @@ function updateOverview(force) {
 }
 // One status line instead of five cards: the feeds below get the height
 function renderStats() {
-  const M = S.goal, b = M.budget, c = M.checklist;
+  const M = S.goal, b = M.budget, c = M.checklist, best = bestScore();
   const workers = M.sessions.filter(s => s.kind === 'worker');
   const running = workers.filter(s => simpleStatus(s) === 'running').length;
   const lim = v => v || '∞';
@@ -746,7 +753,9 @@ function renderStats() {
     + seg('workers', `${running} running`, '', `${workers.length} total, at most ${lim(b.max_concurrent_workers)} at once`)
     + seg('turns', `worker ${b.worker_turns}/${lim(b.max_worker_turns)} · meta ${b.meta_turns}/${lim(b.max_meta_turns)}`)
     + seg('time', fmtDur(b.hours) + (b.from ? ` · ${fmtTime(b.from)} → ${b.to ? fmtTime(b.to) : 'now'}` : ''), '', 'active time of the goal')
-    + seg('total tokens', fmtTok(M.row.tokens), '', 'tokens used by the meta-work, advisor and worker turns (meta-chats excluded)');
+    + seg('total tokens', fmtTok(M.row.tokens), '', 'tokens used by the meta-work, advisor and worker turns (meta-chats excluded)')
+    + (M.scores?.length ? seg('best score', best ? `${best.score} · ${esc(best.role)}` : 'none valid', '',
+      `${M.scores.length} scored worker turns` + (best ? `; the best is turn ${best.turn} of the ${best.role} worker` : '')) : '');
 }
 // One segment per checklist item: done items green, open ones grey
 function planBar(c) {
@@ -1165,10 +1174,13 @@ function saveNoteModal(text) {
 
 // WORKER-AGENTS: running first, retired (no worktree) last, newest first within each; header = role · status · CLI · model/effort
 const workerOpen = w => simpleStatus(w) === 'running' || !!S.open[w.id];
+// The best valid score of a worker's turns, or of the goal's (a `score:` line in goal.md)
+const bestScore = sid => (S.goal.scores || []).filter(x => x.valid && (!sid || x.session === sid))
+  .reduce((a, x) => (!a || x.score > a.score ? x : a), null);
 function workerHead(w) {
-  const st = simpleStatus(w);
+  const st = simpleStatus(w), sc = bestScore(w.id);
   return `<span class="fold">${workerOpen(w) ? '▾' : '▸'}</span><span class="role">${esc(w.role)}</span>${agentPill(st)}
-    <span class="spacer"></span><span class="faint wmeta">${agentLine(w, w.context)}</span>
+    ${sc ? `<span class="faint" title="best score of its turns (turn ${sc.turn})">score ${sc.score}</span>` : ''}<span class="spacer"></span><span class="faint wmeta">${agentLine(w, w.context)}</span>
     <button class="btn small" data-log="${w.id}">expand</button>${st === 'running' ? `<button class="btn small stop" data-stop="${w.id}">stop</button>` : ''}`;
 }
 function paintHeads() { renderMetaWorkHead(); renderWorkers(); if (!$('#chat-sel:focus')) renderChatBar(); }
