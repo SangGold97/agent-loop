@@ -805,6 +805,8 @@ def test_usage_limit_until_reads_the_reset():
     assert time.localtime(usage_limit_until("You've hit your session limit · resets 5pm (Asia/Bangkok)", now))[2:5] \
         == (7, 17, 0)
     assert usage_limit_until("usage limit reached", now) == now + 3600
+    agy = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h56m17s."
+    assert usage_limit_until(agy, now) == now + 2 * 3600 + 56 * 60 + 17
 
 
 def test_wsl_disk_free_counts_the_virtual_disks_own_free_blocks(monkeypatch, tmp_path):

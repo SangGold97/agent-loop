@@ -108,8 +108,10 @@ class Adapter:
 
 # Plan/quota exhaustion as the CLIs word it ("You've hit your usage limit ... try again at 9:45 PM",
 # "Claude AI usage limit reached|<epoch>", "You've hit your limit · resets 9pm", "You've hit your session limit ·
-# resets 5pm", "You have exhausted your quota on this model."); a plain 429 rate limit is not one
-USAGE_LIMIT_RE = re.compile(r"usage limit|hit your (?:usage |session )?limit|limit reached|exhausted your quota", re.I)
+# resets 5pm", "You have exhausted your quota on this model.", "Individual quota reached ... Resets in 2h56m17s.");
+# a plain 429 rate limit is not one
+USAGE_LIMIT_RE = re.compile(
+    r"usage limit|hit your (?:usage |session )?limit|limit reached|exhausted your quota|quota reached", re.I)
 
 
 def usage_limit_until(text: str, now: float | None = None) -> float | None:
@@ -121,6 +123,9 @@ def usage_limit_until(text: str, now: float | None = None) -> float | None:
     now = time.time() if now is None else now
     if m := re.search(r"\|(\d{10})\b", text):
         return float(m.group(1))
+    if m := re.search(r"\bin ((?:\d+[hms])+)\b", text, re.I):
+        left = {unit: int(n) for n, unit in re.findall(r"(\d+)([hms])", m.group(1).lower())}
+        return now + left.get("h", 0) * 3600 + left.get("m", 0) * 60 + left.get("s", 0)
     if m := re.search(r"\bin (\d+) (minute|hour|day)s?\b", text, re.I):
         return now + int(m.group(1)) * {"minute": 60, "hour": 3600, "day": 86400}[m.group(2).lower()]
     if m := re.search(r"(?:at|resets?)\s+(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b", text, re.I):
