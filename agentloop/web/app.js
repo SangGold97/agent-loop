@@ -863,8 +863,9 @@ function tuiEvent(e, who) {
   switch (e.type) {
     case 'turn': return `<div class="fr prompt"><div class="fl"><span>▶ ${esc(turnSender(e, who))}</span>
       <span class="spacer"></span><span class="faint">turn ${e.n} · ${hhmm(e.ts)}</span></div><div class="md">${md(e.prompt)}</div></div>`;
-    // A message the running turn took (mid-turn delivery), labelled like a turn's prompt
-    case 'message': return `<div class="fr prompt"><div class="fl"><span>▶ ${esc(turnSender({ prompt: e.text }, who))}</span>
+    // A message the running turn took (mid-turn delivery), labelled like a turn's prompt. Older logs also hold
+    // the CLI's own task notices under this type: they are hidden
+    case 'message': return /^<task-notification>/.test(e.text) ? '' : `<div class="fr prompt"><div class="fl"><span>▶ ${esc(turnSender({ prompt: e.text }, who))}</span>
       <span class="spacer"></span><span class="faint">mid-turn · ${hhmm(e.ts)}</span></div><div class="md">${md(e.text)}</div></div>`;
     case 'text': return `<div class="fr reply"><div class="fl"><span>◀ ${esc(e.sub ? 'subagent' : who.reply)}</span>
       <span class="spacer"></span><span class="faint">${hhmm(e.ts)}</span></div><div class="md">${md(e.text)}</div></div>`;

@@ -836,6 +836,10 @@ def test_claude_live_input_messages_and_rest(tmp_path):
     later = {"type": "user", "isReplay": True,
              "message": {"role": "user", "content": [{"type": "text", "text": "more"}]}}
     assert ad.parse(later, st) == [{"type": "message", "text": "more"}]
+    # The CLI replays its own notice that a background command ended: that is no message from anyone
+    notice = {"type": "user", "isReplay": True, "origin": {"kind": "task-notification"},
+              "message": {"role": "user", "content": "<task-notification>\n<task-id>b1</task-id>"}}
+    assert ad.parse(notice, st) == []
     assert not st.rest
     ad.parse({"type": "result", "subtype": "success", "result": "done"}, st)
     assert st.rest and st.replays == 2

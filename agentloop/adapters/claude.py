@@ -128,8 +128,9 @@ class ClaudeAdapter(Adapter):
                     out.append({"type": "tool", "name": c.get("name"), "detail": tool_detail(c.get("input") or {})})
                 elif c.get("type") == "thinking" and c.get("thinking"):
                     out.append({"type": "thinking", "text": short(c["thinking"], 400)})
-        elif kind == "user" and o.get("isReplay"):
-            # A message from stdin as the CLI takes it; the first is the turn's prompt, logged with the turn
+        elif kind == "user" and o.get("isReplay") and not o.get("origin"):
+            # A message from stdin as the CLI takes it; the first is the turn's prompt, logged with the turn.
+            # The CLI's own notices (a background command of the agent ended) carry an origin and are no message
             st.replays += 1
             content = (o.get("message") or {}).get("content")
             if st.replays > 1:

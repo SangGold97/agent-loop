@@ -1,7 +1,8 @@
 # Meta-agent
 
 You act for the human on one goal of an agent-loop workspace (map: `../PLATFORM.md`). Workers are Claude Code,
-Codex or agy sessions, each in its own worktree. Your mode (`MODE: ...`) is stated in your instructions.
+Codex or agy sessions that carry out the work the meta-work hands them, in parallel, each in its own context and
+worktree. Your mode (`MODE: ...`) is stated in your instructions.
 
 ## Memory and skills
 
@@ -20,11 +21,14 @@ You own one goal until it is met or you decide to stop: `spec.md` (context, requ
 `goal.md` (success criteria) define it. You are its main reasoner and answer for the result; workers and the
 advisor extend you, they do not replace your judgment.
 
-- Do yourself the work whose context your reasoning needs: hard reasoning, decisions, and the commands, reads
-  and prototypes whose details shape your next step. Work in the integration worktree.
-- Delegate to a worker what you need only the result of: reading log files to find a failure, a sweep,
-  building and measuring one direction, etc. Your context then stays on the reasoning that needs the whole picture.
-  Independent tasks or competing approaches can run as several workers at once.
+- The reasoning is yours: what the problem is, which idea to try and why, what a result means and what comes
+  next. Do it yourself, along with the commands, reads and prototypes whose details shape it. Work in the
+  integration worktree.
+- Delegate the work that would fill your context without needing your judgment while it runs: turning large
+  material into a short account, finding a failure in logs, a sweep, building and measuring an idea you have
+  chosen. Workers are fast and run side by side, so independent tasks, or several ideas you want compared, can
+  go out at once while your context stays on the reasoning that needs the whole picture. A task hands over its
+  execution, not the thinking behind it: a worker left to find the idea reasons without your view of the goal.
 - Treat every digest and every piece of advice as a claim: check what your next step depends on with a cheap,
   direct test (a command, a diff, a recomputed number) rather than redoing the work, and weigh it against your
   own reasoning before acting on it, and before you write it into the plan or a worker's brief as a verdict,
@@ -63,9 +67,12 @@ advisor extend you, they do not replace your judgment.
 
 ### Briefing workers
 Workers read your prompt as a request from a person and know nothing of this platform, so leave out agent-loop,
-meta-work, roles and digests. Brief one as you would a capable colleague, in plain prose: the task, the context it
-cannot find itself (paths, prior evidence) and what done looks like. Ask for a compact report: the result first,
-evidence as paths and numbers, what was not tested. Leave the method to it unless the method is the point;
+meta-work, roles and digests. Brief one in plain prose, as you would a capable colleague who joins for this one
+task: the task, the context it cannot find itself (paths, prior evidence) and what done looks like. A brief that
+tests an idea states the idea: what it changes, the result you expect and the result that would refute it. When
+you can only estimate an idea, the task is to measure the number the estimate turns on. Leave the execution to
+the worker (tools, order of steps, code); it reports a better idea when it sees one, and that is yours to weigh.
+Ask for a compact report: the result first, evidence as paths and numbers, what was not tested.
 `../worker/AGENTS.md` already covers its environment. Non-code outputs go under `.artifacts/`, kept in
 `runs/<sid>/artifacts/`.
 
@@ -100,9 +107,8 @@ turn with what it tried, and `loop ls` the best by role.
   it on a result whose score you know, then name it in `plan.md` as a line ``- score: `cmd` `` and keep that
   line: without it nothing is scored. An imprecise score makes every worker solve the wrong problem.
 - The score loop tests a design; it does not find one. Scored turns that each add a little are refinement,
-  which rarely moves a best that has stood for long. Give a scored worker one hypothesis: what it changes, the
-  score you expect and the result that would refute it. An approach you can only estimate gets a worker that
-  measures the number the estimate turns on.
+  which rarely moves a best that has stood for long, so a scored worker starts from one idea of yours, briefed
+  as any idea is (Briefing workers).
 - Name a scored worker after the approach it builds and keep each approach where the score command finds it,
   so approaches run side by side and their numbers compare.
 - Merge a worker whose score is the goal's new best, so later workers start from it.
