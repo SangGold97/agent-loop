@@ -72,6 +72,8 @@ def test_agy_argv_and_stdin(tmp_path):
     assert a[:5] == ["agy", "--output-format", "stream-json", "--input-format", "stream-json"]
     assert a[a.index("--model") + 1] == "gemini-4-argon" and a[a.index("--effort") + 1] == "high"
     assert a[a.index("--conversation") + 1] == "c1" and "--dangerously-skip-permissions" in a and "300000" not in a
+    assert AgyAdapter().env(s) == {"AGY_CLI_AUTO_COMPACT_OVERRIDE": 300000}
+    assert AgyAdapter().env(RunSpec(agent="agy", kind="meta", cwd=tmp_path, prompt="x")) == {}
     msg = json.loads(AgyAdapter().stdin(s))
     assert msg["event"] == "user" and msg["message"]["content"].startswith("<instructions>\nMODE: META-WORK\n")
     assert msg["message"]["content"].endswith("\n\n[Kickoff] go")
@@ -105,6 +107,16 @@ def test_agy_parse_stream():
     # This turn's own calls count, not the conversation total in `result`; context is the last call's input
     assert st.vendor_id == "C" and st.final == "DONE" and st.tokens == 315 and st.context == 240
     assert not st.is_error
+
+
+def test_agy_counts_compactions():
+    # As agy 1.5.26 streams an auto-compaction: a `checkpoint` step carrying its summarizing call's usage
+    st, ad = ParseState(), AgyAdapter()
+    usage = {"input_tokens": 43143, "output_tokens": 1025, "cache_read_tokens": 18644}
+    line = {"event": "step_update", "step_update": {"conversation_id": "C", "step_index": 8, "state": "DONE",
+                                                    "step_type": "checkpoint", "usage": usage}}
+    assert ad.parse(line, st) == [{"type": "compacted", "pre": 61787, "post": None}]
+    assert ad.parse(line, st) == [] and st.compactions == 1 and st.tokens == 44168
 
 
 def test_claude_usage_limit_reads_the_error_code_and_reset():

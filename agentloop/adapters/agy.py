@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import subprocess
 
-from .base import Adapter, ParseState, RunSpec, epoch, short, tool_result
+from .base import Adapter, ParseState, RunSpec, epoch, short, to_tokens, tool_result
 
 TOOL_KEYS = ("CommandLine", "TargetFile", "AbsolutePath", "Path", "Url", "Query", "SearchPath", "DirectoryPath",
              "toolSummary")
@@ -38,6 +38,11 @@ class AgyAdapter(Adapter):
             a += ["--conversation", s.resume_id]
         return a
 
+    def env(self, s: RunSpec) -> dict:
+        # agy has no flag or settings key for its auto-compact window, only this variable
+        tokens = to_tokens(s.autocompact)
+        return {"AGY_CLI_AUTO_COMPACT_OVERRIDE": tokens} if tokens else {}
+
     def stdin(self, s: RunSpec) -> str:
         # agy has no system-prompt flag: the instructions lead the turn's message, as the meta harness expects
         text = f"<instructions>\n{s.system_text.strip()}\n</instructions>\n\n{s.prompt}" if s.system_text else s.prompt
@@ -66,6 +71,16 @@ class AgyAdapter(Adapter):
                     st.tokens = sum(billed(u) for u in st.call_usage)
                     st.context = (su["usage"].get("input_tokens") or 0) + (su["usage"].get("cache_read_tokens") or 0)
                     out.append({"type": "usage", "context": st.context})
+            elif stype == "checkpoint" and done and step not in st.steps:
+                # A compaction: its summarizing call is billed, and reads the context it compacts
+                st.steps[step] = True
+                st.compactions += 1
+                usage = su.get("usage") or {}
+                if usage:
+                    st.call_usage.append(usage)
+                    st.tokens = sum(billed(u) for u in st.call_usage)
+                pre = (usage.get("input_tokens") or 0) + (usage.get("cache_read_tokens") or 0)
+                out.append({"type": "compacted", "pre": pre or st.context or None, "post": None})
             elif stype == "tool":
                 info = su.get("tool_info") or {}
                 if step not in st.steps:  # a tool step may report progress more than once

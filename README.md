@@ -72,7 +72,7 @@ To run it on another machine and use the UI from this one, see [remote/README.md
   agy sessions run agy's default agent, with your own agy skills, plugins and MCP servers, and stop at the git root
   as Codex does; their layer's instructions (mode text, `worker/AGENTS.md` and an index of `worker/skills/`) lead
   each turn's prompt, and the guard reaches them through `~/.gemini/config/plugins/agentloop/`, a plugin whose hook
-  does nothing outside agent-loop sessions. agy has no autocompact setting.
+  does nothing outside agent-loop sessions. agy takes `autocompact` through `AGY_CLI_AUTO_COMPACT_OVERRIDE`.
 - After every agent turn the control plane reverts edits to `spec.md`, `goal.md`, `goal.yaml`, `loop.yaml`, `hooks.json`
   (the changed copy is kept in `.loop/reverted/<time>/`, and the UI shows an alert).
 - Budgets (concurrency, worker/meta turns) are enforced by the control plane; advisor consultations count toward

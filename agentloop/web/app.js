@@ -8,7 +8,6 @@ const S = { workspaces: [], route: {}, goal: null, feeds: {}, infra: null, histo
   partial: {}, modal: null, open: {}, more: {}, chatOut: false };
 const main = document.getElementById('main');
 const AGENTS = ['claude', 'codex', 'agy'];
-const NO_AUTOCOMPACT = ['agy'];  // CLIs without an auto-compact setting
 const FEED_TYPES = ['turn', 'message', 'text', 'tool', 'tool_result', 'thinking', 'compacted', 'turn_end', 'error'];
 
 // ---------- helpers ----------
@@ -38,9 +37,9 @@ const toK = v => {
 };
 const kUnit = k => Number(k) >= 1000 ? `k = ${fmtTok(Number(k) * 1e3)}` : 'k';
 // A number input in thousands with its unit beside it; the unit also spells out millions as the human types
-function tokInput(attrs, value, placeholder, disabled = false) {
+function tokInput(attrs, value, placeholder) {
   const k = toK(value);
-  return `<span class="tok"><input type="number" min="1" step="1" ${attrs} value="${k}" placeholder="${esc(placeholder)}" ${disabled ? 'disabled' : ''}><span class="unit">${kUnit(k)}</span></span>`;
+  return `<span class="tok"><input type="number" min="1" step="1" ${attrs} value="${k}" placeholder="${esc(placeholder)}"><span class="unit">${kUnit(k)}</span></span>`;
 }
 document.addEventListener('input', e => {
   const unit = e.target.closest('.tok')?.querySelector('.unit');
@@ -242,8 +241,7 @@ async function loadModels() { try { S.models = await api('/api/models'); } catch
 
 // ---------- agent settings form (HUMAN layer, new goal, new meta-chat) ----------
 // Empty autocompact = the CLI's own setting (for Claude Code: autoCompactWindow in ~/.claude/settings.json)
-const autocompactHint = agent => NO_AUTOCOMPACT.includes(agent) ? 'n/a'
-  : S.models?.[agent]?.autocompact ? `CLI: ${toK(S.models[agent].autocompact)}` : 'CLI default';
+const autocompactHint = agent => S.models?.[agent]?.autocompact ? `CLI: ${toK(S.models[agent].autocompact)}` : 'CLI default';
 function agentRow(key, conf = {}, opts = {}) {
   const agent = conf.agent || opts.agent || 'claude';
   const off = opts.toggle && conf.enabled === false;
@@ -252,7 +250,7 @@ function agentRow(key, conf = {}, opts = {}) {
     ${opts.fixedAgent ? `<div>${esc(agent)}</div>` : `<select data-f="agent">${AGENTS.map(a => `<option ${a === agent ? 'selected' : ''}>${a}</option>`).join('')}</select>`}
     <select data-f="model">${modelOptions(agent, conf.model)}</select>
     <select data-f="effort">${effortOptions(agent, conf.model, conf.effort)}</select>
-    ${opts.noAutocompact ? '<span></span>' : tokInput('data-f="autocompact" title="compact the context at this many thousand tokens; empty = the CLI\'s own setting"', conf.autocompact, autocompactHint(agent), NO_AUTOCOMPACT.includes(agent))}
+    ${opts.noAutocompact ? '<span></span>' : tokInput('data-f="autocompact" title="compact the context at this many thousand tokens; empty = the CLI\'s own setting"', conf.autocompact, autocompactHint(agent))}
   </div>`;
 }
 function agentHeader(label = '') {
@@ -269,11 +267,7 @@ function wireAgentRows(root, onChange) {
           $$('.chrome-opt', root).forEach(el => { el.style.display = e.target.value === 'claude' ? '' : 'none'; });
         $('[data-f=model]', row).innerHTML = modelOptions(e.target.value, null);
         const ac = $('[data-f=autocompact]', row);
-        if (ac) {
-          ac.placeholder = autocompactHint(e.target.value);
-          ac.disabled = NO_AUTOCOMPACT.includes(e.target.value);
-          if (ac.disabled) { ac.value = ''; ac.nextElementSibling.textContent = kUnit(''); }
-        }
+        if (ac) ac.placeholder = autocompactHint(e.target.value);
       }
       if (f === 'agent' || f === 'model') {
         const agent = row.dataset.agent, eff = $('[data-f=effort]', row);
@@ -872,7 +866,7 @@ function tuiEvent(e, who) {
     case 'tool': return `<div class="tl"><span class="dotc">⏺</span><b>${esc(e.name)}</b> ${esc(e.detail || '')}</div>`;
     case 'tool_result': return e.text ? `<div class="tres ${e.error ? 'err' : ''}">⎿ ${esc(firstLines(e.text, 3))}</div>` : '';
     case 'thinking': return `<div class="think">✻ ${esc(firstLine(e.text))}</div>`;
-    case 'compacted': return `<div class="think">✻ context compacted${e.pre ? ` (${toK(e.pre)}k → ${toK(e.post || 0)}k tokens)` : ''}</div>`;
+    case 'compacted': return `<div class="think">✻ context compacted${e.pre ? ` (${toK(e.pre)}k${e.post ? ` → ${toK(e.post)}k` : ''} tokens)` : ''}</div>`;
     case 'error': return /--dangerously-bypass-hook-trust/.test(e.text) ? '' : `<div class="fe err">! ${esc(e.text)}</div>`;
     case 'turn_end': return e.status === 'failed' ? `<div class="fe err">! turn ${e.n} failed${e.error ? ': ' + esc(e.error) : ''}</div>` : '';
     default: return '';
