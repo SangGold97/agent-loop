@@ -234,7 +234,13 @@ def main():
             emit({"type": "user", "message": {"content": [{"type": "tool_result", "content": "hello"}]}})
             text = "**Result:** created hello.py\n**Evidence:** python hello.py -> hello"
     elif role == "meta-work":
-        if "ADVICE_BUILD" in _spec(gdir):
+        if "[System] Still running:" in prompt and \
+                not re.search(r"\[(Kickoff|Handoff|Worker|Advice|Job|Check-in|Budget)", prompt):
+            # A pursue event alone: every step depends on what is in flight, so the turn names it and ends
+            with open(gdir / ".pursue.txt", "a") as f:
+                f.write(prompt + "\n---\n")
+            text = "Waiting: the running work's result settles the next decision."
+        elif "ADVICE_BUILD" in _spec(gdir):
             # One consultation; its job-woken follow-up brings the prototype, which the meta-work merges
             if "[Kickoff]" in prompt:
                 text = loop("advise", stdin="Prototype and score the idea.")
@@ -303,7 +309,8 @@ def main():
         elif "QUEUESEND" in _spec(gdir) and "[Worker" in prompt and "· turn 2]" not in prompt:
             text = "waiting for its second turn"
         elif "CHECKIN" in _spec(gdir) and "[Kickoff]" in prompt:
-            # Leaves a long job running and ends its turn: before the job ends, only a check-in wakes it
+            # Leaves a long job running and ends its turn: a pursue event follows, then only a check-in wakes it
+            (gdir / "plan.md").write_text("# Plan\n\n- [x] start the job\n- [ ] check the job\n")
             text = loop("run", "--", "sleep", "299")
         elif "CHECKIN" in _spec(gdir) and "[Check-in]" in prompt:
             (gdir / ".checkin.txt").write_text(prompt)

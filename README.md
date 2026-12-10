@@ -131,6 +131,10 @@ To run it on another machine and use the UI from this one, see [remote/README.md
   meta-work, the meta-work gets a `[Check-in]` naming the running jobs and their logs, so a job that hangs or goes
   wrong is looked at before it ends; if all is well it ends its turn. A turn on a check-in alone costs no meta turn
   of the budget.
+- When a meta-work turn ends normally while workers, advisors or jobs still run and nothing waits for it, the
+  meta-work gets a `[System] Still running: …` event (pursue) that asks it to work first-hand on the open question
+  none of them covers, or to name the result it waits for. It follows no turn it opened itself, comes at most once
+  per `idle_checkin_min`, and its turn alone costs no meta turn.
 - VRAM is granted per job: `loop run --vram <GB> -- <cmd>` waits until one GPU has that much left
   to grant (its total minus `vram_reserve_gb`, minus every grant in full and what other programs use), then shows
   the job that GPU alone. VRAM has no hard cap, so a job may use more than its grant while the GPU has room; once

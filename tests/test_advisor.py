@@ -53,7 +53,9 @@ def test_advice_round_trip_is_fresh_and_accounted(server):
     advice = client.get(f"/api/goals/advice-full/{gid}").json()["advice"]  # the PLAN & ADVICE tab
     text = "Consider a different validation split."
     assert advice == {s["id"]: [{"turn": 1, "status": "completed", "text": text}] for s in sessions}
-    assert engine.db.goal("advice-full", gid)["tokens"] == 75
+    # Five meta turns, two advisor turns, and the pursue turns a running consultation brought
+    pursued = engine.db.one("SELECT COUNT(*) c FROM inbox WHERE ws='advice-full' AND kind='pursue'")["c"]
+    assert engine.db.goal("advice-full", gid)["tokens"] == 75 + 15 * pursued
     assert not (engine.wsp("advice-full") / "repo/advisor.txt").exists()
 
 

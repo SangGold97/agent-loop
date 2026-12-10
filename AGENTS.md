@@ -25,6 +25,8 @@ sessions, merges their work and closes the goal; the human steers from the web U
   goes into the goal's `inbox` table. `Engine.meta_loop` drains it into one meta-work turn; items stay in flight
   (`consumed=2`) until the turn ends and go back to the queue on crash or restart. When all its agents have been
   idle for `idle_checkin_min`, `Engine.check_in` (infra loop) queues a `[Check-in]`, whose turn alone costs no meta turn.
+  A turn that ends normally with work in flight and nothing queued gets a pursue event (`Engine.pursue`,
+  `PURSUE_TEXT`), at most once per `idle_checkin_min` and never after a turn it opened; it too costs no meta turn.
 - **Mid-turn delivery** (`goal.yaml → mid_turn`, off by default): `Engine.offer` hands a session in a turn what
   waits for it. Claude takes it on stdin (stream-json input kept open until the CLI is at rest, `Runner.write`);
   Codex and agy through the `agentloop/mailbox.py` hook, which runs while the session's `$LOOP_MAILBOX` flag

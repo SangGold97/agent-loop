@@ -69,6 +69,18 @@ JOB_WAIT_S = 90  # how long `loop run` shows a job's output before leaving it to
 # turn gets what waits
 MID_TURN_KINDS = ("worker_done", "advice", "note", "system", "file_changed")
 MID_TURN_UNTIL = 0.8
+# Pursue: a meta-work turn that ends normally while work is in flight is followed by this event, at most once per
+# idle_checkin_min and never after a turn it opened itself
+PURSUE_TEXT = """[System] Still running: {sessions}. {delivery}
+The goal is still open{open_items}.
+Until those results arrive, keep pursuing the goal instead of going idle. The
+work in flight covers what you handed out; the open question that the outcome
+depends on most, and that none of it covers, is yours to work on now. Do it
+first-hand: read the sources, run the checks, build the small trial, so that
+your next decision stands on evidence you have seen rather than on a report.
+If every step you can see depends on a result still in flight, waiting is the
+right call: name that result and the decision it will settle, then end your
+turn."""
 
 
 def clock(ts: float) -> str:
@@ -1717,8 +1729,9 @@ class Engine:
                                                         f"resumes after {clock(res.limited_until)}.")
             return end != start
         m = self.goal_row(ws, gid)
-        # A turn on nothing but a check-in, events it took mid-turn included, costs no meta turn of the budget
-        spent = self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed=2 AND kind != 'checkin'", ws, gid)
+        # A turn on nothing but a check-in or pursue event, events it took mid-turn included, costs no meta turn
+        spent = self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed=2 "
+                            "AND kind NOT IN ('checkin', 'pursue')", ws, gid)
         fields = {"meta_turns": m["meta_turns"] + bool(spent), "tokens": m["tokens"] + res.tokens}
         if reverted:
             self.db.push_inbox(ws, gid, "system", {"text": "[System] Reverted your edits to human-owned files: "
@@ -1800,6 +1813,8 @@ class Engine:
                 or self.goal_row(ws, gid)["final_turn"]:
             if progressed:  # work the meta-work did itself next to running workers counts too
                 self.set_goal(ws, gid, idle_streak=0)
+            if not pending and not self.goal_row(ws, gid)["final_turn"]:
+                self.pursue(ws, gid, items)
             return
         if (ws, gid) in self.ram_wait_goals:  # waiting for RAM is not idleness; the sampler sends the next event
             return
@@ -1814,6 +1829,31 @@ class Engine:
         else:
             await self.stop_goal(ws, gid, status="paused")
             self.publish("alert", ws=ws, goal=gid, text="Meta-work went idle; goal paused.")
+
+    def pursue(self, ws: str, gid: str, items: list[dict]) -> None:
+        """After a meta-work turn that ended normally with work in flight, open its next turn with PURSUE_TEXT,
+        unless that turn was itself opened by one or the last one is newer than idle_checkin_min."""
+        now, m = time.time(), self.goal_row(ws, gid)
+        if any(i["kind"] == "pursue" for i in items) or self.db.session(m["meta_work"])["status"] != "idle":
+            return
+        last = self.db.one("SELECT MAX(ts) AS ts FROM inbox WHERE ws=? AND goal=? AND kind='pursue'", ws, gid)["ts"]
+        if last and now - last < (workspace_config(self.wsp(ws))["idle_checkin_min"] or 0) * 60:
+            return
+        # What runs, with its role and how long its current turn (or the job) has run
+        running = []
+        for s in self.workers(ws, gid, running_only=True) + self.advisors(ws, gid):
+            t = self.db.one("SELECT MAX(started) AS ts FROM turns WHERE session=? AND status='running'", s["id"])
+            running.append(f"{s['id']} ({s['role']}, {span(now - (t['ts'] or s['created']))})")
+        running += [f"{j['id']} (job of {j['session']}, {span(now - j['started'])})" for j in self.db.q(
+            "SELECT * FROM jobs WHERE ws=? AND goal=? AND status='running' ORDER BY started", ws, gid)]
+        if not running:
+            return
+        plan = self.gdir(ws, gid) / "plan.md"
+        todo = re.findall(r"^\s*[-*] \[ \]\s*(.+?)\s*$", plan.read_text() if plan.exists() else "", re.M)[:5]
+        delivery = "Their results reach you in this turn as they arrive." if self.mid_turn(ws, gid) \
+            else "Their results start your next turn."
+        self.db.push_inbox(ws, gid, "pursue", {"text": PURSUE_TEXT.format(
+            sessions=", ".join(running), delivery=delivery, open_items=": " + "; ".join(todo) if todo else "")})
 
     async def finish(self, ws: str, gid: str, status: str, report: str, verify: list[dict], by: str) -> None:
         gdir = self.gdir(ws, gid)
