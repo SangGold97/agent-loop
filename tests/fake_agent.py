@@ -117,6 +117,19 @@ def main():
         emit({"type": "result", "subtype": "success", "result": text, "session_id": sid,
               "usage": {"input_tokens": 10, "output_tokens": 5}})
         return
+    # The first meta-work turn of a CUTLIMIT goal works, then the usage limit cuts it off; the next one closes the goal
+    if role == "meta-work" and "CUTLIMIT" in _spec(gdir):
+        if not (gdir / ".limit-meta-work").exists():
+            (gdir / ".limit-meta-work").write_text("")
+            text = f"Claude AI usage limit reached|{int(time.time()) + 1}"
+            emit({"type": "result", "subtype": "success", "is_error": True, "result": text, "session_id": sid,
+                  "usage": {"input_tokens": 50, "output_tokens": 20}})
+            return
+        (gdir / ".cut.txt").write_text(prompt)
+        text = loop("done", "--status", "success", stdin="- closed after the cut-off")
+        emit({"type": "result", "subtype": "success", "result": text, "session_id": sid,
+              "usage": {"input_tokens": 10, "output_tokens": 5}})
+        return
     # The first meta-work turn of a LIMIT goal (or worker turn of a WLIMIT one) hits a usage limit, as the CLI says it
     if "ADVICE" not in _spec(gdir) and "LIMIT" in prompt + _spec(gdir) and not (gdir / f".limit-{role}").exists() and \
             (role == "worker") == ("WLIMIT" in _spec(gdir)):

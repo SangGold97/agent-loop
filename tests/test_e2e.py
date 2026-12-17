@@ -505,6 +505,26 @@ def test_meta_usage_limit_waits_for_reset(server, monkeypatch):
     assert row["fail_streak"] == 0
 
 
+def test_meta_turn_cut_off_by_usage_limit_is_not_repeated(server, monkeypatch):
+    client, engine = server
+    monkeypatch.setattr("agentloop.engine.LIMIT_SLACK_S", 0)
+    client.post("/api/workspaces", json={"name": "cutoff"})
+    gid = client.post("/api/workspaces/cutoff/goals", json={
+        "title": "Cut off", "spec": "Work until the limit CUTLIMIT", "goal": "- closed",
+        "config": goal_config()}).json()["id"]
+    client.post(f"/api/goals/cutoff/{gid}/start")
+    row = wait_for(lambda: (r := client.get(f"/api/goals/cutoff/{gid}").json()["row"])["meta_turns"] == 2 and r)
+    # The turn that worked before the limit cut it off counts and keeps its events: the next one only goes on
+    prompt = (engine.wsp("cutoff") / "goals" / gid / ".cut.txt").read_text()
+    assert prompt.startswith("[System] fake hit its usage limit during your last turn, which stopped there.")
+    assert "[Kickoff]" not in prompt and row["fail_streak"] == 0
+    # A restart notice replaces the one still waiting instead of stacking
+    for _ in range(2):
+        engine.db.push_inbox("cutoff", gid, "system", {"text": "[System] The platform restarted."}, key="restart")
+    waiting = engine.db.q("SELECT id FROM inbox WHERE ws='cutoff' AND consumed=0 AND payload LIKE '%restarted%'")
+    assert len(waiting) == 1
+
+
 def test_worker_usage_limit_is_reported_and_refunded(server):
     client, engine = server
     client.post("/api/workspaces", json={"name": "wquota"})
@@ -854,12 +874,15 @@ def test_cli_usage_limits_are_kept_shown_and_warned(server, monkeypatch):
     assert client.post(f"/api/notes/{nid}/reject", json={}).status_code == 200
     notes_md = (engine.wsp("usage") / "goals" / gid / "notes.md").read_text()
     assert note()["status"] == "rejected" and "never mind" not in notes_md and "later" in notes_md
-    # Past QUOTA_WARN, running goals hear it once, deferred, until the window drops below it again
+    # Past QUOTA_WARN, running goals hear it once per window, deferred, also after a restart forgot it
     engine.db.x("UPDATE goals SET status='running' WHERE ws='usage' AND id=?", gid)
     try:
         high = [{"name": "5h", "used": 0.95, "resets_at": time.time() + 3600}]
-        for windows in (high, high, [{**high[0], "used": 0.2}], high):
+        later = [{**high[0], "resets_at": time.time() + 6 * 3600}]
+        for windows in (high, high, [{**high[0], "used": 0.2}], high, later):
             engine.set_quota("fake", windows)
+        engine.quota_warned.clear()  # what a restart forgets
+        engine.set_quota("fake", later)
         warned = engine.db.q("SELECT deferred FROM inbox WHERE ws='usage' AND payload LIKE '%fake has used 95%'")
         assert [r["deferred"] for r in warned] == [1, 1]
         # A CLI the goal's config gives no role (agy is disabled for its workers) is not its concern

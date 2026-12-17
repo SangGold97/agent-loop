@@ -110,6 +110,13 @@ class DB:
     def goal(self, ws: str, gid: str) -> dict | None:
         return self.one("SELECT * FROM goals WHERE ws=? AND id=?", ws, gid)
 
-    def push_inbox(self, ws: str, gid: str, kind: str, payload: dict, deferred: bool = False) -> int:
+    def push_inbox(self, ws: str, gid: str, kind: str, payload: dict, deferred: bool = False,
+                   key: str | None = None) -> int:
+        """Queue an event for the goal's meta-work. A `key` names a notice that replaces its predecessor of the
+        same key still waiting, so repeating it (a restart, a usage warning) never stacks copies."""
+        if key:
+            payload = {**payload, "key": key}
+            self.x("UPDATE inbox SET consumed=1 WHERE ws=? AND goal=? AND consumed=0 "
+                   "AND json_extract(payload, '$.key')=?", ws, gid, key)
         return self.x("INSERT INTO inbox(ws, goal, ts, kind, payload, deferred) VALUES(?,?,?,?,?,?)",
                       ws, gid, time.time(), kind, json.dumps(payload), int(deferred))

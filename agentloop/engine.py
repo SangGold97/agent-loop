@@ -287,11 +287,15 @@ class Engine:
             reset = f", which resets at {clock(w['resets_at'])}" if w.get("resets_at") else ""
             text = (f"{agent} has used {w['used']:.0%} of its {w['name']} usage window{reset}; prefer another CLI "
                     "for new workers and sends until then.")
+            # Once per window and goal, also across restarts (the reset time is rounded: CLIs report it apart)
+            once = f"quota {agent} {w['name']} {round((w.get('resets_at') or 0) / 900)}"
             for g in self.db.q("SELECT ws, id FROM goals WHERE status='running'"):
-                if agent not in self.goal_agents(g["ws"], g["id"]):
+                if agent not in self.goal_agents(g["ws"], g["id"]) or self.db.one(
+                        "SELECT 1 FROM inbox WHERE ws=? AND goal=? AND json_extract(payload, '$.key')=?",
+                        g["ws"], g["id"], once):
                     continue
-                self.db.push_inbox(g["ws"], g["id"], "system",
-                                   {"text": f"[System] {text}", "until": w.get("resets_at")}, deferred=True)
+                self.db.push_inbox(g["ws"], g["id"], "system", {"text": f"[System] {text}",
+                                   "until": w.get("resets_at")}, deferred=True, key=once)
                 self.publish("alert", ws=g["ws"], goal=g["id"], text=text)
 
     def check_disk(self, free_gb: float) -> None:
@@ -552,7 +556,8 @@ class Engine:
             self.db.push_inbox(m["ws"], m["id"], "system", {"text": (
                 "[System] The platform restarted. " + (f"Interrupted workers: {', '.join(names)} "
                 "(continue them with `loop send`)." if names else "No workers were interrupted.")
-                + (f" Your messages to {', '.join(lost)} were not delivered." if lost else "")), "brief": True})
+                + (f" Your messages to {', '.join(lost)} were not delivered." if lost else "")), "brief": True},
+                key="restart")
             self.kick(m["ws"], m["id"])
         # Harness prompts follow the platform templates unless the human customised them; every workspace has
         # the shared venv its sessions run in
@@ -1754,7 +1759,15 @@ class Engine:
                 "project changes in the integration worktree only.")}, deferred=True)
             self.publish("alert", ws=ws, goal=gid, text=f"repo/ changed during meta-work turn {n}; please check it.")
         workspace.commit(p, f"meta-work({orch['id']})", f"meta-work({orch['id']}): {gid} turn {n}", protected=False)
-        if res.limited_until:
+        if res.limited_until and res.tokens:
+            # Cut off mid-turn: its events reached the session, which goes on from where it stopped at the reset
+            self.vendor_limits[orch["agent"]] = res.limited_until
+            self.db.push_inbox(ws, gid, "system", {"text": (
+                f"[System] {orch['agent']} hit its usage limit during your last turn, which stopped there. The limit "
+                "has reset: go on from where you stopped; the events of that turn are not repeated.")})
+            self.publish("alert", ws=ws, goal=gid, text=f"Meta-work CLI {orch['agent']} hit its usage limit mid-turn; "
+                                                        f"the goal resumes after {clock(res.limited_until)}.")
+        elif res.limited_until:
             # The CLI refused to run: no meta turn spent and no failure counted; the same events are redelivered
             self.vendor_limits[orch["agent"]] = res.limited_until
             self.requeue(ws, gid)
@@ -1777,7 +1790,7 @@ class Engine:
                                                             ".loop/reverted/): " + ", ".join(reverted))
         if res.stopped:  # a human-stopped turn: keep its events for the next trigger
             self.requeue(ws, gid, deferred=True)
-        if res.error and not res.stopped:
+        if res.error and not res.stopped and not res.limited_until:
             streak = fields["fail_streak"] = m["fail_streak"] + 1
             self.requeue(ws, gid)  # redeliver the same events on the next attempt
             if streak >= FAIL_PAUSE:
