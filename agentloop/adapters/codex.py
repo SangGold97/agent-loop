@@ -104,18 +104,20 @@ class CodexAdapter(Adapter):
         files = sorted(Path(s.codex_home, "sessions").rglob(f"rollout-*{vendor_id}.jsonl"))
         # The rollout logs the thread's running total after every model call, also for a turn stopped before
         # turn.completed: this turn's tokens are its growth since this run's first task started. The TUI's context
-        # figure is the last call's size. Usage limits come only from the rollout too, with each token count.
+        # figure is the last call's size. Usage limits and compactions come only from the rollout too.
         total = before = last = None
         in_turn = False
         for line in files[-1].read_text().splitlines() if files else []:
-            if '"task_started"' not in line and '"token_count"' not in line:
+            if '"task_started"' not in line and '"token_count"' not in line and '"compacted"' not in line:
                 continue
             try:
                 o = json.loads(line)
             except ValueError:
                 continue
             payload = o.get("payload") or {}
-            if payload.get("type") == "task_started" and not in_turn and epoch(o.get("timestamp")) >= st.started:
+            if o.get("type") == "compacted":  # a compaction of this run's turn (rotate_at_compact counts them)
+                st.compactions += epoch(o.get("timestamp")) >= st.started
+            elif payload.get("type") == "task_started" and not in_turn and epoch(o.get("timestamp")) >= st.started:
                 in_turn, before = True, total
             elif payload.get("type") == "token_count":
                 if payload.get("info"):

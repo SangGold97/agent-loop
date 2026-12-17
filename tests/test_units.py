@@ -743,14 +743,17 @@ def test_codex_turn_tokens_from_rollout(tmp_path):
     count = lambda t, n: json.dumps({"timestamp": stamp(t), "type": "event_msg", "payload": {"type": "token_count", "info": {
         "total_token_usage": {"input_tokens": n, "cached_input_tokens": n // 2, "output_tokens": 10},
         "last_token_usage": {"total_tokens": 70}}}})
+    compacted = lambda t: json.dumps({"timestamp": stamp(t), "type": "compacted", "payload": {"message": ""}})
     start = time.time()
     (day / "rollout-2026-10-06T16-45-19-T1.jsonl").write_text("\n".join(
-        [task(start - 100), count(start - 90, 1000), task(start + 1), count(start + 2, 1400), count(start + 3, 1600)]))
+        [task(start - 100), compacted(start - 95), count(start - 90, 1000), task(start + 1), count(start + 2, 1400),
+         compacted(start + 2.5), count(start + 3, 1600)]))
     spec = RunSpec(agent="codex", kind="worker", cwd=tmp_path, prompt="x", codex_home=tmp_path)
     for reported in (810, 0):  # turn.completed's running total, or nothing for a stopped turn
         st = ParseState(vendor_id="T1", started=start, tokens=reported)
         CodexAdapter().finish(st, spec)
-        assert (st.tokens, st.context) == (810 - 510, 70)
+        # Only this run's compaction counts (rotate_at_compact)
+        assert (st.tokens, st.context, st.compactions) == (810 - 510, 70, 1)
     st = ParseState(vendor_id="T1", started=start + 10)  # stopped before its task started
     CodexAdapter().finish(st, spec)
     assert st.tokens == 0

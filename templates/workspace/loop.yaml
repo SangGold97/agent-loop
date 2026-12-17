@@ -9,7 +9,7 @@ defaults:
     model: opus               # models and efforts: Agent CLIs page (follows the installed CLI version)
     effort: high
     autocompact: 200k         # tokens before auto-compaction (null = CLI default)
-    rotate_at_compact: null   # claude: after this many compactions, continue in a fresh meta-work session
+    rotate_at_compact: null   # after this many compactions (any CLI), continue in a fresh meta-work session
     chrome: false             # claude only: give the meta-work Claude in Chrome (the human's browser)
     pursue: false             # claude only: a turn about to end while work runs is asked to go on, three times
   meta_advisor:               # consulted by the meta-work through loop advise
