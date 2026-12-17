@@ -1,7 +1,9 @@
 [project]
 name = "agentloop"
 version = "0.1.0"
-description = "Human-on-the-loop platform: meta-agents orchestrate Claude Code / Codex workers until a Definition of Done is met."
+description = "Human-on-the-loop platform: meta-agents orchestrate Claude Code, Codex and agy workers until a goal is met."
+readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.10"
 dependencies = ["fastapi", "uvicorn[standard]", "pyyaml", "psutil"]
 
