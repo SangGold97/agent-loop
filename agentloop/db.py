@@ -1,5 +1,5 @@
 """SQLite runtime state: goals, sessions, turns, inbox events, notes, meta-chat messages, detached jobs, mail
-(messages for a worker, advisor or meta-chat sent while it runs) and scored worker turns."""
+(messages for a worker, advisor or meta-chat sent while it runs) and scores of the integration branch."""
 from __future__ import annotations
 
 import json
@@ -48,9 +48,10 @@ ADDED_COLUMNS = [("goals", "first_started", "REAL"), ("goals", "base", "TEXT"), 
                  ("goals", "pr", "TEXT"), ("notes", "seq", "INT"), ("jobs", "rc", "INT"),
                  ("sessions", "resume_at", "REAL"), ("sessions", "resume_prompt", "TEXT"),
                  ("jobs", "prov", "TEXT"), ("jobs", "peak_gb", "REAL"), ("goals", "start_at", "REAL"),
-                 ("sessions", "compactions", "INT DEFAULT 0"), ("sessions", "score_from", "INT DEFAULT 0")]
+                 ("sessions", "compactions", "INT DEFAULT 0")]
 # Columns no longer kept: the platform does not track spend, and GPUs go to jobs (`loop run --vram`), not sessions
-DROPPED_COLUMNS = [("goals", "cost"), ("sessions", "cost"), ("turns", "cost"), ("sessions", "gpu")]
+DROPPED_COLUMNS = [("goals", "cost"), ("sessions", "cost"), ("turns", "cost"), ("sessions", "gpu"),
+                   ("sessions", "score_from")]
 
 
 class DB:

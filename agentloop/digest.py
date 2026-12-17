@@ -75,13 +75,6 @@ def verify_commands(goal: str) -> list[str]:
     return cmds
 
 
-def score_command(plan: str) -> str | None:
-    """The score command the meta-work names in plan.md: the first line `- score: \\`cmd\\``. The backticks
-    are required, so that a line of prose about the score is never run."""
-    m = re.search(r"^\s*(?:[-*]\s*)?score:\s*`([^`]+)`", plan, re.I | re.M)
-    return m.group(1).strip() if m else None
-
-
 def own_line(plan: str) -> str | None:
     """The question the meta-work works on first-hand: the first line `- own: <question>` of plan.md."""
     m = re.search(r"^\s*[-*]\s*own:\s*(.+?)\s*$", plan, re.I | re.M)
@@ -102,7 +95,7 @@ def score_result(out: str) -> dict:
 
 
 def score_line(row: dict, same: dict | None = None) -> str:
-    """One scored turn in a line of text: its score, or why it has none, and what the command said."""
+    """One score in a line of text: its score, or why it has none, and what the command said."""
     res = json.loads(row["result"] or "{}")
     said = str(res.get("summary") or res.get("error") or "").strip()[:400]
     if row["score"] is None:
@@ -110,7 +103,7 @@ def score_line(row: dict, same: dict | None = None) -> str:
     else:
         head = f"score {row['score']:g}" + ("" if row["valid"] else " (not valid)")
     if same:
-        head += f", the same as {same['session']} turn {same['turn']}"
+        head += f", the same as {same['sha'][:7]}"
     return f"{head}: {said}" if said else head
 
 

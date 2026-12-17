@@ -1,7 +1,7 @@
 """`agentloop retro <workspace> <goal>`: a read-only account of how a goal ran, for the human tuning the harness.
 
 It reads the state database and the sessions' raw CLI logs and reports where tokens went per kind of session
-(context sizes, compactions, cold prompt caches), what the scored worker turns produced per role, what usage
+(context sizes, compactions, cold prompt caches), the integration branch's scores, what usage
 limits and failures cost, which jobs took the time, and how often the human stepped in. Token detail comes from Claude logs; other CLIs show the database totals.
 """
 from __future__ import annotations
@@ -102,34 +102,17 @@ def family(cmd: str) -> str:
     return name
 
 
-def score_lines(rows: list[dict], logs: dict[str, dict], hours: float) -> list[str]:
-    """The goal's scored worker turns: how many per hour in which a turn ran, how many built something no earlier
-    turn had (a new `digest`), what one cost in context re-read, and the same by role."""
+def score_lines(rows: list[dict]) -> list[str]:
+    """The integration branch's scores: how many, how many valid, how often the best rose, and the best."""
     if not rows:
         return []
-    seen, new = set(), set()
+    best, rises = None, 0
     for r in rows:
-        digest = json.loads(r["result"] or "{}").get("digest")
-        if digest is None or digest not in seen:
-            new.add(r["id"])
-        seen.add(digest)
-    # A worker's tokens count once, however many of its turns were scored
-    read = lambda group: sum(logs[s]["read"] for s in {r["session"] for r in group} if s in logs)
-    best = lambda group: max((r["score"] for r in group if r["valid"]), default=None)
-    row = lambda group: (f"{len({r['session'] for r in group})} | {len(group)} | {sum(r['valid'] for r in group)} | "
-                         f"{sum(r['id'] in new for r in group)} | {'–' if best(group) is None else f'{best(group):g}'} | "
-                         f"{fmt(read(group) / len(group))}")
-    n, fresh = len(rows), len(new)
-    out = ["", f"Scores: {n} scored turns, {sum(r['valid'] for r in rows)} valid, {n / max(hours, 1e-9):.1f} per hour; "
-               f"{fresh} built something new, {fresh / max(hours, 1e-9):.1f} per hour; best "
-               f"{'–' if best(rows) is None else f'{best(rows):g}'}; cache read per scored turn {fmt(read(rows) / n)}.",
-           "role | workers | scored turns | valid | new | best | cache read per scored turn"]
-    by = {}
-    for r in rows:
-        by.setdefault(r["role"], []).append(r)
-    out += [f"{role} | {row(group)}" for role, group in sorted(
-        by.items(), key=lambda kv: -(best(kv[1]) if best(kv[1]) is not None else float("-inf")))]
-    return out
+        if r["valid"] and (best is None or r["score"] > best):
+            rises += best is not None
+            best = r["score"]
+    return ["", f"Integration scores: {len(rows)}, {sum(r['valid'] for r in rows)} valid; the best rose {rises} "
+                f"times, to {'–' if best is None else f'{best:g}'}."]
 
 
 def report(db_path: Path, ws_dir: Path, ws: str, gid: str) -> str:
@@ -187,7 +170,7 @@ def report(db_path: Path, ws_dir: Path, ws: str, gid: str) -> str:
                       for k, a in tools.items() if a["calls"])
     if calls:
         lines.append(f"Tool calls: {calls}.")
-    lines += score_lines(q("SELECT * FROM scores WHERE ws=? AND goal=? ORDER BY id", ws, gid), by_sid, busy)
+    lines += score_lines(q("SELECT * FROM scores WHERE ws=? AND goal=? AND session IS NULL ORDER BY id", ws, gid))
 
     # Usage limits and failures
     texts = [json.loads(i["payload"]).get("text", "") for i in inbox if i["kind"] == "system"]
