@@ -34,9 +34,6 @@ DEFAULTS: dict = {
         "mid_turn": False,
         # Meta sessions get a one-time reminder per turn to check the premise of `loop note|done|stop` (guard.nudge)
         "inverse_check": True,
-        # The human's score command, run on the integration branch each time it changes (Engine.rescore); its last
-        # output line is a JSON object with a number `score`, higher is better. Empty: no automatic scoring
-        "score": None,
     },
     "infra": {"pool_reserve_gb": 3, "worker_memory_max_gb": None, "vram_reserve_gb": 1},
     "turn_timeout_min": 180,
@@ -50,7 +47,7 @@ DEFAULTS: dict = {
 
 # Goal-level keys that override workspace defaults
 GOAL_KEYS = ("meta_work", "meta_advisor", "workers", "budget", "language", "base_branch", "mid_turn",
-             "inverse_check", "score")
+             "inverse_check")
 
 
 def home() -> Path:
@@ -99,9 +96,6 @@ def goal_config(ws: Path, gid: str) -> dict:
     """Effective config for a goal: workspace config with goal overrides in `defaults`."""
     cfg = workspace_config(ws)
     goal = load_yaml(ws / "goals" / gid / "goal.yaml")
-    # A goal from before `score` replaced the search option keeps its score command while search was on
-    if "score" not in goal and isinstance(goal.get("search"), dict) and goal["search"].get("enabled"):
-        goal["score"] = goal["search"].get("score")
     cfg["goal"] = deep_merge(cfg["defaults"], {k: goal[k] for k in GOAL_KEYS if k in goal})
     cfg["goal"]["title"] = goal.get("title", gid)
     return cfg

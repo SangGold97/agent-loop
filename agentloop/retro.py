@@ -1,7 +1,7 @@
 """`agentloop retro <workspace> <goal>`: a read-only account of how a goal ran, for the human tuning the harness.
 
 It reads the state database and the sessions' raw CLI logs and reports where tokens went per kind of session
-(context sizes, compactions, cold prompt caches), the integration branch's scores, what usage
+(context sizes, compactions, cold prompt caches), what usage
 limits and failures cost, which jobs took the time, and how often the human stepped in. Token detail comes from Claude logs; other CLIs show the database totals.
 """
 from __future__ import annotations
@@ -102,19 +102,6 @@ def family(cmd: str) -> str:
     return name
 
 
-def score_lines(rows: list[dict]) -> list[str]:
-    """The integration branch's scores: how many, how many valid, how often the best rose, and the best."""
-    if not rows:
-        return []
-    best, rises = None, 0
-    for r in rows:
-        if r["valid"] and (best is None or r["score"] > best):
-            rises += best is not None
-            best = r["score"]
-    return ["", f"Integration scores: {len(rows)}, {sum(r['valid'] for r in rows)} valid; the best rose {rises} "
-                f"times, to {'–' if best is None else f'{best:g}'}."]
-
-
 def report(db_path: Path, ws_dir: Path, ws: str, gid: str) -> str:
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
@@ -170,7 +157,6 @@ def report(db_path: Path, ws_dir: Path, ws: str, gid: str) -> str:
                       for k, a in tools.items() if a["calls"])
     if calls:
         lines.append(f"Tool calls: {calls}.")
-    lines += score_lines(q("SELECT * FROM scores WHERE ws=? AND goal=? AND session IS NULL ORDER BY id", ws, gid))
 
     # Usage limits and failures
     texts = [json.loads(i["payload"]).get("text", "") for i in inbox if i["kind"] == "system"]

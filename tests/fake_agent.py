@@ -21,19 +21,6 @@ def loop(*args, stdin=None):
     return (out.stdout + out.stderr).strip()
 
 
-# Scores a checkout of the integration branch: the number in its value file
-SCORE_CMD = ("python3 -c \"import json, pathlib; v = float(pathlib.Path('value.txt').read_text()); "
-             "print('scoring'); print(json.dumps({'score': v, 'summary': 'value %g' % v, 'digest': str(v)}))\"")
-
-
-def wait_file(path, text, timeout=30):
-    """Wait until `path` holds `text` (a score the platform records while the meta-work turn runs)."""
-    for _ in range(timeout * 10):
-        if path.exists() and text in path.read_text():
-            return
-        time.sleep(0.1)
-
-
 def _spec(gdir):
     return (gdir / "spec.md").read_text() if (gdir / "spec.md").exists() else ""
 
@@ -163,9 +150,6 @@ def main():
         if "[Job " in prompt:  # resumed by the platform with the result of a detached job
             Path(".artifacts/job.txt").write_text(prompt)
             text = "**Result:** read the job result"
-        elif "SCORE" in prompt:
-            Path("value.txt").write_text("1")
-            text = "**Result:** value 1"
         elif "FAIL" in prompt:
             Path("broken.txt").write_text("partial\n")
             text = "**Result:** failed on purpose\n**Issues:** simulated failure"
@@ -347,39 +331,6 @@ def main():
         elif "[Handoff]" in prompt and (m := re.search(r"\[Worker (w-\w+)", prompt)):
             (gdir / ".handoff.txt").write_text(prompt)
             text = loop("merge", m.group(1)) + "\n" + loop("done", "--status", "success", stdin="- hello.py exists")
-        elif "RESCORE" in _spec(gdir):
-            # Changes the integration branch in two turns in a row while a slow score runs, then closes
-            int_wt = Path(os.environ["LOOP_WS"]) / "wt" / gdir.name
-            changes = gdir / ".changes"
-            n = int(changes.read_text()) if changes.exists() else 0
-            if n < 2:
-                changes.write_text(str(n + 1))
-                (int_wt / "a.txt").write_text(str(n))
-                text = "changed a.txt"
-            else:
-                # The second change cancelled the run on the first: one score runs, on the newest commit
-                runs = lambda: [p for p in psutil.process_iter(["cmdline"]) if p.info["cmdline"] == ["sleep", "30"]]
-                for _ in range(100):
-                    if runs():
-                        break
-                    time.sleep(0.1)
-                time.sleep(1)
-                (gdir / ".runs.txt").write_text(str(len(runs())))
-                text = loop("done", "--status", "success", stdin="- changed twice")
-        elif "SCORE" in _spec(gdir) and "[Kickoff]" in prompt:
-            (gdir / ".kickoff.txt").write_text(prompt)
-            text = loop("spawn", "--agent", "fake", "--role", "a", "--prompt", "Raise the value SCORE")
-        elif "SCORE" in _spec(gdir) and (m := re.search(r"\[Worker (w-\w+)", prompt)):
-            # The merge is scored while the turn runs; the meta-work's own change is scored after it ends
-            text = loop("merge", m.group(1))
-            wait_file(gdir / "scores.md", "value 1")
-            (Path(os.environ["LOOP_WS"]) / "wt" / gdir.name / "value.txt").write_text("2")
-            text += "\nraised the value to 2"
-        elif "SCORE" in _spec(gdir) and "Nothing is running" in prompt:
-            (gdir / ".score.txt").write_text(prompt)
-            wait_file(gdir / "scores.md", "value 2")
-            (gdir / ".ls.txt").write_text(loop("ls"))
-            text = loop("done", "--status", "success", stdin="- value 2")
         elif "[Kickoff]" in prompt:
             (gdir / "plan.md").write_text("# Plan\n\n- [ ] create hello.py\n")
             task = "Create hello.py" + "".join(f" {k}" for k in ("TAMPER", "RAMJOB", "DETACH", "DETACHSLOW")

@@ -90,9 +90,7 @@ own plan.
 
 ### Integration
 Workers branch from `loop/<goal>/integration`; the platform commits your changes in its worktree under your
-name, and `loop merge W` merges a worker's branch into it. When the goal has a score command (your kickoff names
-it), each new state of the branch is scored and the result arrives as a `[Score]` event; `scores.md` in the goal
-dir lists them all.
+name, and `loop merge W` merges a worker's branch into it.
 
 ### Stopping
 `loop done` closes the goal: `success` when every goal criterion is met with evidence, `partial` when

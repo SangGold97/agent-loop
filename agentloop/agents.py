@@ -254,8 +254,6 @@ def config_errors(doc: dict) -> list[str]:
             errors.append(f"unknown worker agent {agent!r} (use {', '.join(ADAPTERS)})")
         elif isinstance(conf, dict) and conf.get("enabled", True):
             errors.append(check_agent_conf(agent, conf, catalog))
-    if doc.get("score") is not None and not isinstance(doc["score"], str):
-        errors.append("score must be a command or empty")
     return [e for e in errors if e]
 
 

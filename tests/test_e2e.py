@@ -18,7 +18,6 @@ from agentloop.engine import AgentError
 from agentloop.runner import jobs_tmp_root, scratch_root, systemd_available
 
 from conftest import wait_for
-from fake_agent import SCORE_CMD
 
 FAKE_ROLE = {"agent": "fake", "model": None, "effort": None, "autocompact": None}
 
@@ -123,50 +122,6 @@ def test_retired_worker_keeps_branch_and_log_but_cannot_be_sent(server):
     assert not Path(w["cwd"]).exists() and (ws / "goals" / gid / "runs" / w["id"] / "artifacts" / "prompt.txt").exists()
     assert subprocess.run(["git", "rev-parse", "--verify", "-q", w["branch"]], cwd=ws / "repo").returncode == 0
     assert client.post(f"/api/goals/retire/{gid}/accept").status_code == 200
-
-
-def test_integration_is_scored_each_time_it_changes(server):
-    client, engine = server
-    client.post("/api/workspaces", json={"name": "score"})
-    ws = Path(engine.wsp("score"))
-    gid = client.post("/api/workspaces/score/goals", json={
-        "title": "Score", "spec": "Raise the value SCORE", "goal": "- value as high as it gets",
-        "config": {**goal_config(), "score": SCORE_CMD}}).json()["id"]
-    client.post(f"/api/goals/score/{gid}/start")
-    view = wait_for(lambda: (v := client.get(f"/api/goals/score/{gid}").json())["row"]["status"]
-                    == "awaiting_review" and v)
-    gdir = ws / "goals" / gid
-    assert f"scores the integration branch with `{SCORE_CMD}` each time it changes" in \
-        (gdir / ".kickoff.txt").read_text()
-    # The starting state (no value yet) after the kickoff turn, then the merge while the next turn ran and the
-    # meta-work's own commit after that turn ended
-    assert [(x["score"], x["valid"]) for x in view["scores"]] == [(None, 0), (1, 1), (2, 1)]
-    first, second = (x["sha"][:7] for x in view["scores"][1:])
-    # Each result reached the meta-work as a [Score] event in its next turn, and `loop ls` shows the latest
-    assert f"[Score] Integration {first} (" in (gdir / ".score.txt").read_text() and \
-        f"): score 1: value 1. Best: 1 at {first}." in (gdir / ".score.txt").read_text()
-    assert f"Integration score: {second} score 2: value 2; best 2 at {second}" in (gdir / ".ls.txt").read_text()
-    assert f"| {second} | score 2: value 2 |" in (gdir / "scores.md").read_text()
-    assert not list((ws / "wt").glob(f"{gid}-score*"))
-
-
-def test_newer_integration_commit_cancels_the_running_score(server):
-    client, engine = server
-    client.post("/api/workspaces", json={"name": "rescore"})
-    ws = Path(engine.wsp("rescore"))
-    gid = client.post("/api/workspaces/rescore/goals", json={
-        "title": "Rescore", "spec": "Change twice RESCORE", "goal": "- changed",
-        "config": {**goal_config(), "score": "sleep 30; echo '{\"score\": 1}'"}}).json()["id"]
-    started = time.time()
-    client.post(f"/api/goals/rescore/{gid}/start")
-    view = wait_for(lambda: (v := client.get(f"/api/goals/rescore/{gid}").json())["row"]["status"]
-                    == "awaiting_review" and v, timeout=30)
-    # The second commit cancelled the score of the first, and closing the goal cancelled the second
-    assert (ws / "goals" / gid / ".runs.txt").read_text() == "1"
-    assert time.time() - started < 30 and view["scores"] == [] and not engine.scoring
-    wait_for(lambda: not [p for p in psutil.process_iter(["cmdline"]) if p.info["cmdline"] == ["sleep", "30"]],
-             timeout=10)
-    assert not list((ws / "wt").glob(f"{gid}-score*"))
 
 
 def test_worker_edit_to_human_file_is_reverted(server):

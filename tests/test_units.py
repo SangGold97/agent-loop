@@ -210,15 +210,6 @@ def test_verify_and_checklist():
     # The meta-work's own line is the first `- own:` item; prose mentioning it is not one
     assert digest.own_line("My own: notes\n- own: why is D 323 T?\n- own: later") == "why is D 323 T?"
     assert digest.own_line("- [ ] own the merge") is None
-    # A score is the last JSON line with a number score; without one, the end of the output says why
-    out = 'building\n{"score": "x"}\n{"score": 3, "summary": "ok"}\ndone\n'
-    assert digest.score_result(out) == {"score": 3, "summary": "ok"}
-    assert digest.score_result("Traceback: boom\n") == {"error": "Traceback: boom"}
-    row = lambda score, valid, res: {"score": score, "valid": valid, "result": json.dumps(res)}
-    assert digest.score_line(row(3, 1, {"summary": "ok"}), {"sha": "abc1234def"}) == \
-        "score 3, the same as abc1234: ok"
-    assert digest.score_line(row(1, 0, {})) == "score 1 (not valid)"
-    assert digest.score_line(row(None, 0, {"error": "boom"})) == "could not be scored: boom"
     assert digest.checklist("- [x] a\n- [ ] b\n* [X] c") == (2, 3)
 
 
@@ -979,9 +970,6 @@ def test_retro_report(tmp_path):
     db.push_inbox("w", "g", "system", {"text": "[System] w-1 was not resumed with the result of its job (x)"})
     db.push_inbox("w", "g", "system", {"text": "[System] The human resumed the goal. Check `loop ls` and continue."})
     db.x("INSERT INTO notes(ws, goal, ts, text, author, status) VALUES('w','g',?,'be bold','human','delivered')", now)
-    # Three scores of the integration branch, two of them valid; the best rose once
-    for valid, score in ((1, 1.0), (0, None), (1, 2.5)):
-        db.x("INSERT INTO scores(ws, goal, valid, score, result) VALUES('w','g',?,?,'{}')", valid, score)
     logs = tmp_path / "ws" / ".loop" / "sessions"
     logs.mkdir(parents=True)
     call = lambda mid, read, write, tools=1: {"type": "assistant", "message": {"id": mid, "usage": {
@@ -1001,7 +989,6 @@ def test_retro_report(tmp_path):
     assert "Jobs: 2, 1 failed or stopped" in text and "tools.score | 1 | 0" in text and "build.sh | 1 | 1" in text
     assert "Human: 1 notes (human 1), 0 edits of spec, goal or config, 1 resumes." in text
     assert "1.0 h of them with a turn running" in text
-    assert "Integration scores: 3, 2 valid; the best rose 1 times, to 2.5." in text
     assert [family(c) for c in ("FOO=1 python script.py --x", "nice -n 5 python -m a.b", "(time ./run.sh)")] == \
         ["script.py", "a.b", "run.sh"]
     assert report(tmp_path / "state.db", tmp_path / "ws", "w", "nope") == "No goal w/nope."

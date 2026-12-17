@@ -1,5 +1,5 @@
 """SQLite runtime state: goals, sessions, turns, inbox events, notes, meta-chat messages, detached jobs, mail
-(messages for a worker, advisor or meta-chat sent while it runs) and scores of the integration branch."""
+(messages for a worker, advisor or meta-chat sent while it runs)."""
 from __future__ import annotations
 
 import json
@@ -39,9 +39,6 @@ CREATE TABLE IF NOT EXISTS jobs(
   id TEXT PRIMARY KEY, session TEXT, ws TEXT, goal TEXT, cmd TEXT, log TEXT, unit TEXT, pid INT,
   grant_info TEXT, started REAL, ended REAL, status TEXT, result TEXT, reported INT DEFAULT 0, rc INT,
   prov TEXT, peak_gb REAL);
-CREATE TABLE IF NOT EXISTS scores(
-  id INTEGER PRIMARY KEY, ws TEXT, goal TEXT, session TEXT, turn INT, role TEXT, sha TEXT,
-  valid INT DEFAULT 0, score REAL, result TEXT, what TEXT, created REAL);
 """
 # Columns added after the first release: (table, column, type)
 ADDED_COLUMNS = [("goals", "first_started", "REAL"), ("goals", "base", "TEXT"), ("goals", "pushed", "REAL"),
@@ -81,6 +78,7 @@ class DB:
                               "WHERE status='approved'")
             # Pursue events from before the meta-work's Stop hook replaced them
             self.conn.execute("UPDATE inbox SET consumed=1 WHERE kind='pursue' AND consumed!=1")
+            self.conn.execute("DROP TABLE IF EXISTS scores")  # scores of the removed search option
             for table, col in DROPPED_COLUMNS:
                 if col in [r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")]:
                     self.conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")

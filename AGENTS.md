@@ -49,10 +49,6 @@ sessions, merges their work and closes the goal; the human steers from the web U
   reply becomes a digest (`digest.py`) pushed to the inbox. `loop merge` merges into
   `loop/<goal>/integration`, checked out at `wt/<goal>` (`gitops.py`). The meta-work may also change code
   there; `Engine.checkpoint` commits those changes before a spawn, merge or `loop done` and after each turn.
-- **Score** (`goal.yaml → score`, the human's command): `Engine.rescore` scores the integration branch's HEAD
-  each time it changes (after `loop merge` and the meta-work's turn), cancelling a run on an older commit
-  (`Engine.score_head`: `run_verify` in a detached checkout `wt/<goal>-score-<sha>`, a row in `scores`, the ledger
-  `goals/<goal>/scores.md`, a deferred `[Score]` event). An empty command scores nothing.
 - **Jobs**: `loop run` runs its helper as a user service outside the turn's scope (`jobs`
   table); `Engine.wake_for_jobs` delivers the result as a worker turn or a meta-work event.
 - **Usage limits**: a turn the CLI refuses for its usage limit is not counted. At the reset, `wake_at` resumes the

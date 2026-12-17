@@ -151,9 +151,7 @@ def create_app(api_url: str) -> FastAPI:
                 "sessions": sessions, "advice": advice,
                 "notes": engine.db.q("SELECT * FROM notes WHERE ws=? AND goal=? ORDER BY id DESC", ws, gid),
                 "verify": digest.verify_commands(files["goal.md"]), "meta_active": (ws, gid) in engine.meta_active,
-                "base": base, "remote": remote, "merged": merged,
-                "scores": engine.db.q("SELECT sha, valid, score, result, what, created FROM scores WHERE ws=? "
-                                      "AND goal=? AND session IS NULL ORDER BY id", ws, gid)}
+                "base": base, "remote": remote, "merged": merged}
 
     @app.delete("/api/goals/{ws}/{gid}")
     async def delete_goal(ws: str, gid: str):
@@ -327,7 +325,6 @@ def create_app(api_url: str) -> FastAPI:
             text = await engine.stop_worker(caller, b.get("sid", ""))
         elif cmd == "merge":
             text = await asyncio.to_thread(engine.merge_worker, caller, b.get("sid", ""))
-            engine.rescore(caller["ws"], caller["goal"])  # a merge moves the integration branch
         elif cmd == "retire":
             text = await asyncio.to_thread(engine.retire_worker, caller, b.get("sid", ""))
         elif cmd == "done":

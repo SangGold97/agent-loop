@@ -81,32 +81,6 @@ def own_line(plan: str) -> str | None:
     return m.group(1) if m else None
 
 
-def score_result(out: str) -> dict:
-    """What a score command printed: its last output line that is a JSON object with a number `score`
-    (`valid`, default true, `summary` and `digest`, which names what was built, are optional)."""
-    for line in reversed(out.strip().splitlines()):
-        try:
-            data = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(data, dict) and isinstance(data.get("score"), (int, float)):
-            return data
-    return {"error": out.strip()[-600:] or "no output"}
-
-
-def score_line(row: dict, same: dict | None = None) -> str:
-    """One score in a line of text: its score, or why it has none, and what the command said."""
-    res = json.loads(row["result"] or "{}")
-    said = str(res.get("summary") or res.get("error") or "").strip()[:400]
-    if row["score"] is None:
-        head = "could not be scored"
-    else:
-        head = f"score {row['score']:g}" + ("" if row["valid"] else " (not valid)")
-    if same:
-        head += f", the same as {same['sha'][:7]}"
-    return f"{head}: {said}" if said else head
-
-
 def checklist(plan: str) -> tuple[int, int]:
     done = len(re.findall(r"^\s*[-*] \[[xX]\]", plan, re.M))
     todo = len(re.findall(r"^\s*[-*] \[ \]", plan, re.M))

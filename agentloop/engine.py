@@ -209,8 +209,6 @@ class Engine:
         self.job_watched: set[str] = set()  # jobs whose `loop run` still shows them, which reports their end
         # Turns running now (start time, turn number, event log), and how many messages each took while it ran
         self.live_turns: dict[str, dict] = {}
-        # Goal -> the run of its score command and the integration commit it scores (Engine.rescore)
-        self.scoring: dict[tuple[str, str], tuple[asyncio.Task, str]] = {}
         self.mid_turn_got: dict[str, int] = {}
         # Pursue: per meta-work turn, the messages asked since its last event and whether it ended with all used;
         # per goal, the recent turns (seconds, final reply) that did so in a row (Engine.challenge)
@@ -1536,13 +1534,11 @@ class Engine:
         mc = cfg["goal"]
         agents = "\n".join(f"  - `--agent {a}`: {c.get('model') or 'default model'} / effort {c.get('effort') or 'default'}"
                            for a, c in mc["workers"].items() if c.get("enabled", True))
-        score = (f"- The platform scores the integration branch with `{mc['score']}` each time it changes; each "
-                 "result reaches you as a [Score] event.\n") if mc["score"] else ""
         return (f"[Kickoff] Goal \"{mc['title']}\" ({gid}) in workspace {ws}.\n"
                 f"- Project repo: {p / 'repo'} (the human's checkout: read it, do not change it).\n"
                 f"- Worker agents (the human fixed model and effort; you pick the CLI and name the role):\n{agents}\n"
                 f"- Your turns and the workers share a {self.pool_gb()} GB RAM pool; only jobs run with "
-                "`loop run --vram <GB>` see a GPU.\n" + score +
+                "`loop run --vram <GB>` see a GPU.\n"
                 f"- Workspace map: {p / 'PLATFORM.md'}. Cross-goal memory: {p / 'meta' / 'memory'}; read its "
                 "README.md first, then the files that bear on this goal.\n\n" + self.brief_text(ws, gid))
 
@@ -1629,8 +1625,6 @@ class Engine:
         for s in self.db.q("SELECT id, kind FROM sessions WHERE ws=? AND goal=?", ws, gid):
             if s["kind"] in kinds:
                 await self.runner.kill(s["id"], stopped=True)
-        if run := self.scoring.get((ws, gid)):
-            run[0].cancel()
 
     def kick(self, ws: str, gid: str) -> None:
         if (ws, gid) not in self.meta_active:
@@ -1737,7 +1731,6 @@ class Engine:
                                    deferred=True)
                 self.publish("alert", ws=ws, goal=gid, text=f"Meta-work changes left uncommitted: {exc}")
             self.db.x("UPDATE turns SET end_commit=? WHERE session=? AND n=?", end, orch["id"], n)
-            self.rescore(ws, gid)
         # The guard misses some shell writes; a changed repo/ is reported, not reverted (it may be the human's work)
         if self.checkout_state(p / "repo") != repo_before:
             self.db.push_inbox(ws, gid, "system", {"text": (
@@ -2016,7 +2009,7 @@ class Engine:
         cond, args = ("ws=? AND goal=?", (ws, gid)) if gid else ("ws=?", (ws,))
         for table in ("turns", "messages"):
             self.db.x(f"DELETE FROM {table} WHERE session IN (SELECT id FROM sessions WHERE {cond})", *args)
-        for table in ("sessions", "inbox", "notes", "scores"):
+        for table in ("sessions", "inbox", "notes"):
             self.db.x(f"DELETE FROM {table} WHERE {cond}", *args)
         self.db.x(f"DELETE FROM goals WHERE {cond.replace('goal', 'id')}", *args)
 
@@ -2427,77 +2420,6 @@ class Engine:
         m = self.goal_row(ws, gid)
         self.set_goal(ws, gid, worker_turns=m["worker_turns"] + 1, idle_streak=0)
 
-    # ---------- scores (goal setting `score`) ----------
-    def rescore(self, ws: str, gid: str) -> None:
-        """Score the integration branch's HEAD with the goal's score command when it changed since its last
-        score; a run still scoring an older commit is cancelled, as only the latest one matters."""
-        p, key = self.wsp(ws), (ws, gid)
-        cmd, wt = goal_config(p, gid)["goal"]["score"], gitops.int_worktree(p, gid)
-        if not cmd or not wt.exists() or self.goal_row(ws, gid)["status"] != "running":
-            return
-        head = gitops.head(wt)
-        last = self.db.one("SELECT sha FROM scores WHERE ws=? AND goal=? AND session IS NULL ORDER BY id DESC "
-                           "LIMIT 1", ws, gid)
-        run = self.scoring.get(key)
-        if (run and run[1] == head) or (not run and last and last["sha"] == head):
-            return
-        if run:
-            run[0].cancel()
-        self.scoring[key] = (self.spawn(self.score_head(ws, gid, head, cmd), goal=key), head)
-
-    async def score_head(self, ws: str, gid: str, sha: str, cmd: str) -> None:
-        """Run the score command in a clean checkout of integration commit `sha`, as a verify command runs, then
-        record the result in `scores` and the ledger and tell the meta-work (deferred: it joins its next turn)."""
-        p, key = self.wsp(ws), (ws, gid)
-        # Each commit has its own checkout, so a cancelled run's cleanup never meets the next run's
-        wt = p / "wt" / f"{gid}-score-{sha[:7]}"
-        try:
-            await asyncio.to_thread(gitops.remove_worktree, p, wt)  # one a restart left behind
-            await asyncio.to_thread(gitops.add_detached_worktree, p, wt.name, sha)
-            res = await self.run_verify(p, wt, f"{gid}-score", cmd, workspace_config(p)["job_timeout_h"] * 3600,
-                                        tail=20_000)
-        finally:
-            if self.scoring.get(key, (None,))[0] is asyncio.current_task():
-                self.scoring.pop(key)
-            await asyncio.to_thread(gitops.remove_worktree, p, wt)
-        data = digest.score_result(res["out"])
-        kept = {k: str(data[k])[:1500] for k in ("summary", "digest", "error") if data.get(k) is not None}
-        subject = gitops.git(p / "repo", "log", "-1", "--format=%s", sha, check=False).strip()[:200]
-        rid = self.db.x("INSERT INTO scores(ws, goal, sha, valid, score, result, what, created) VALUES(?,?,?,?,?,?,?,?)",
-                        ws, gid, sha, int("score" in data and bool(data.get("valid", True))), data.get("score"),
-                        json.dumps(kept), subject, time.time())
-        self.write_scores(ws, gid)
-        self.publish("scores", ws=ws, goal=gid)
-        row = self.db.one("SELECT * FROM scores WHERE id=?", rid)
-        self.db.push_inbox(ws, gid, "system", {"text": (
-            f"[Score] Integration {sha[:7]} ({subject}): {self.score_line(row)}. "
-            f"Best: {self.best_text(ws, gid)}.")}, deferred=True)
-
-    def write_scores(self, ws: str, gid: str) -> None:
-        """Keep the ledger of the integration branch's scores in `scores.md` of the goal dir."""
-        rows = self.db.q("SELECT * FROM scores WHERE ws=? AND goal=? AND session IS NULL ORDER BY id", ws, gid)
-        lines = ["# Integration scores", "", "time | commit | result | subject", "---|---|---|---"]
-        lines += [f"{clock(r['created'])} | {r['sha'][:7]} | {self.score_line(r)} | {r['what'] or ''}".replace(
-            "\n", " ") for r in rows]
-        digest.write_text(self.gdir(ws, gid) / "scores.md", "\n".join(lines) + "\n")
-
-    def best_score(self, ws: str, gid: str) -> dict | None:
-        return self.db.one("SELECT * FROM scores WHERE ws=? AND goal=? AND session IS NULL AND valid=1 "
-                           "ORDER BY score DESC, id LIMIT 1", ws, gid)
-
-    def best_text(self, ws: str, gid: str) -> str:
-        best = self.best_score(ws, gid)
-        return f"{best['score']:g} at {best['sha'][:7]}" if best else "none valid yet"
-
-    def score_line(self, row: dict) -> str:
-        """A score in a line of text, naming an earlier commit that built the same (the same `digest`)."""
-        res = json.loads(row["result"] or "{}")
-        same = res.get("digest") and self.db.one(
-            "SELECT sha FROM scores WHERE ws=? AND goal=? AND session IS NULL AND id<? "
-            "AND json_extract(result, '$.digest')=? ORDER BY id LIMIT 1", row["ws"], row["goal"], row["id"],
-            res["digest"])
-        return digest.score_line(row, same)
-
     async def worker_turn(self, sid: str, prompt: str, woken: str = "") -> None:
         sess = self.db.session(sid)
         ws, gid = sess["ws"], sess["goal"]
@@ -2631,11 +2553,9 @@ class Engine:
         return "retired" if w["status"] != "running" and not Path(w["cwd"]).exists() else w["status"]
 
     @staticmethod
-    async def run_verify(p: Path, wt: Path, sid: str, cmd: str, timeout_s: float = VERIFY_TIMEOUT_S,
-                         tail: int = 1500) -> dict:
-        """Run one verify or score command as a turn runs: in the workspace venv, without a GPU, with a TMPDIR of
-        its own and in a scope of the RAM pool. Whatever it leaves running is stopped once it ends. Returns its
-        exit code and the last `tail` characters of its output."""
+    async def run_verify(p: Path, wt: Path, sid: str, cmd: str) -> dict:
+        """Run one verify command as a turn runs: in the workspace venv, without a GPU, with a TMPDIR of its own
+        and in a scope of the RAM pool. Whatever it leaves running is stopped once it ends."""
         stamp = int(time.time() * 1000)
         tmp = scratch_root() / f"{sid}-verify-{stamp}"
         (tmp / "t").mkdir(parents=True)
@@ -2652,10 +2572,10 @@ class Engine:
                     *argv, cwd=wt, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=fh,
                     stderr=asyncio.subprocess.STDOUT, start_new_session=True)
             try:
-                await asyncio.wait_for(proc.wait(), timeout_s)
-                out = (tmp / "out").read_bytes()[-4 * tail:].decode(errors="replace")[-tail:]
+                await asyncio.wait_for(proc.wait(), VERIFY_TIMEOUT_S)
+                out = (tmp / "out").read_bytes()[-6000:].decode(errors="replace")[-1500:]
             except asyncio.TimeoutError:
-                out = f"timeout after {timeout_s / 60:.0f} min"
+                out = f"timeout after {VERIFY_TIMEOUT_S // 60} min"
         finally:
             # The scope holds the whole tree, even what left the process group; without systemd the group goes
             if unit:
@@ -2712,12 +2632,6 @@ class Engine:
             out += ["", "Running jobs (`loop run`): id | session | running for | command"]
             out += [f"{j['id']} | {j['session']} | {(time.time() - j['started']) / 3600:.1f} h | `{j['cmd'][:120]}`"
                     for j in jobs]
-        # The integration branch's latest score and its best
-        ws, gid = caller["ws"], caller["goal"]
-        if last := self.db.one("SELECT * FROM scores WHERE ws=? AND goal=? AND session IS NULL ORDER BY id DESC "
-                               "LIMIT 1", ws, gid):
-            out += ["", f"Integration score: {last['sha'][:7]} {self.score_line(last)}; best "
-                        f"{self.best_text(ws, gid)} (all: {self.gdir(ws, gid) / 'scores.md'})"]
         return "\n".join(out)
 
     def show_text(self, caller: dict, sid: str, turn: int | None, full: bool, with_log: bool = False) -> str:
