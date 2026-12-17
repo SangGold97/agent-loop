@@ -266,6 +266,7 @@ def human_write(ws: Path, rel: str, text: str) -> str:
 # The mailbox hook (mid-turn delivery for CLIs without live input) starts Python only while the session's mailbox
 # flag exists, so it costs nothing when no message waits and does nothing outside agent-loop sessions
 MAILBOX_SH = f'[ -z "$LOOP_MAILBOX" ] || [ ! -e "$LOOP_MAILBOX" ] || exec "{PYTHON}" -m agentloop.mailbox'
+PURSUE_SH = f'[ -z "$LOOP_PURSUE" ] || exec "{PYTHON}" -m agentloop.pursue'
 
 
 def codex_hooks(ws: Path, layer: str) -> dict:
@@ -367,8 +368,8 @@ CLAUDE_MEMORY_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude/CLA
 
 
 def claude_settings_doc(ws: Path, layer: str) -> dict:
-    """The layer's hooks.json, claudeMdExcludes for every directory above the agent's own cwd, the MCP allowlist
-    and no auto memory.
+    """The layer's hooks.json, claudeMdExcludes for every directory above the agent's own cwd, the MCP allowlist,
+    no auto memory and, for the meta layer, the pursue Stop hook.
 
     Claude Code walks up to / for CLAUDE.md/AGENTS.md, and workspaces usually live inside the platform repo,
     so without this an agent would read the platform's developer docs. Only meta/ and the worktree count:
@@ -383,6 +384,9 @@ def claude_settings_doc(ws: Path, layer: str) -> dict:
     doc["claudeMdExcludes"] = sorted(str(d / name) for d in dirs for name in CLAUDE_MEMORY_NAMES)
     doc["allowedMcpServers"] = [{"serverUrl": url} for url in workspace_config(ws)["mcp_servers"] or []]
     doc["autoMemoryEnabled"] = False
+    if layer == "meta":  # pursue: starts Python only in a meta-work turn that has it on ($LOOP_PURSUE)
+        hook = {"type": "command", "command": f"sh -c '{PURSUE_SH}'", "timeout": 30}
+        doc.setdefault("hooks", {}).setdefault("Stop", []).append({"hooks": [hook]})
     return doc
 
 

@@ -264,7 +264,7 @@ function wireAgentRows(root, onChange) {
       if (f === 'agent') {
         row.dataset.agent = e.target.value;
         if (row.dataset.key === 'meta_work')
-          $$('.chrome-opt', root).forEach(el => { el.style.display = e.target.value === 'claude' ? '' : 'none'; });
+          $$('.claude-opt', root).forEach(el => { el.style.display = e.target.value === 'claude' ? '' : 'none'; });
         $('[data-f=model]', row).innerHTML = modelOptions(e.target.value, null);
         const ac = $('[data-f=autocompact]', row);
         if (ac) ac.placeholder = autocompactHint(e.target.value);
@@ -290,8 +290,9 @@ function readAgentRow(row) {
 }
 // Claude in Chrome acts in the human's own browser with their sign-ins: off unless ticked, Claude meta-work only
 const CHROME_TIP = 'Claude meta-work only: it gets the Claude in Chrome tools and acts in your Chrome with your sign-ins. Workers, advisor and meta-chat never get them.';
-// Shares its row with mid-turn, so the side grid keeps its rows while the Chrome option is hidden
-const chromeHidden = agent => (agent || 'claude') === 'claude' ? '' : 'style="display:none"';
+const PURSUE_TIP = 'Claude meta-work only: when its turn is about to end while workers, the advisor or jobs still run, the platform asks it to go on with its own line of work, up to three times since the turn\'s last event. Three quick turns in a row that end that way make the platform ask the advisor to challenge them. Applies from the next turn.';
+// Share their row with mid-turn, so the side grid keeps its rows while the Claude-only options are hidden
+const claudeHidden = agent => (agent || 'claude') === 'claude' ? '' : 'style="display:none"';
 const MID_TURN_TIP = 'Every agent of the goal: a message to an agent that is working reaches it after its current tool call instead of waiting for its turn to end (worker reports, advice and notes to the meta-work, loop send to a worker, follow-ups to the advisor, your chat messages). Off: messages wait for the turn to end. Takes effect at once.';
 const ROTATE_TIP = 'Meta-work only (Claude): after this many automatic compactions the platform asks the session to bring plan.md up to date, then continues the goal in a fresh session that starts from spec, goal, plan and notes. Empty = never.';
 const SEARCH_TIP = 'For a goal with a number to raise. The meta-work starts workers with loop spawn --score: after each turn the platform scores the worker\'s checkout in a clean copy, gives it the result to go on from, and keeps every scored turn in scores.md. Off: workers run one turn per prompt and report.';
@@ -312,7 +313,8 @@ function configForm(conf, footer = '') {
       <div class="k" title="${ROTATE_TIP}">rotate after</div>
       <span class="tok"><input type="number" min="1" step="1" data-rotate value="${mw.rotate_at_compact ?? ''}" placeholder="off (e.g. 5)" title="${ROTATE_TIP}"><span class="unit">compactions</span></span>
       <div class="k">options</div>
-      <div class="opt-row"><label class="inline chrome-opt" title="${CHROME_TIP}" ${chromeHidden(mw.agent)}><input type="checkbox" data-chrome ${mw.chrome ? 'checked' : ''}> meta-work uses Claude in Chrome</label>
+      <div class="opt-row"><label class="inline claude-opt" title="${CHROME_TIP}" ${claudeHidden(mw.agent)}><input type="checkbox" data-chrome ${mw.chrome ? 'checked' : ''}> meta-work uses Claude in Chrome</label>
+        <label class="inline claude-opt" title="${PURSUE_TIP}" ${claudeHidden(mw.agent)}><input type="checkbox" data-pursue ${mw.pursue ? 'checked' : ''}> pursue</label>
         <label class="inline" title="${MID_TURN_TIP}"><input type="checkbox" data-mid-turn ${conf.mid_turn ? 'checked' : ''}> mid-turn</label>
         <label class="inline" title="${INVERSE_CHECK_TIP}"><input type="checkbox" data-inverse-check ${(conf.inverse_check ?? true) ? 'checked' : ''}> inverse-check</label>
         <label class="inline" title="${SEARCH_TIP}"><input type="checkbox" data-search ${conf.search?.enabled ? 'checked' : ''}> search</label></div>
@@ -333,6 +335,7 @@ function readConfigForm(root) {
   const metaWork = readAgentRow(rows.find(r => r.dataset.key === 'meta_work'));
   metaWork.rotate_at_compact = readCount($('[data-rotate]', root), 'rotate after');
   metaWork.chrome = $('[data-chrome]', root).checked && metaWork.agent === 'claude';
+  metaWork.pursue = $('[data-pursue]', root).checked && metaWork.agent === 'claude';
   const workers = {};
   rows.filter(r => r.dataset.key.startsWith('worker:')).forEach(r => {
     const { agent, ...conf } = readAgentRow(r);
@@ -1554,9 +1557,12 @@ function handle(evt) {
       if (done && op) {
         delete S.opDone[evt.name];
         const what = `${cliName(evt.name)} ${op.op === 'smoke' ? 'smoke test' : 'update'}`;
-        if (op.state === 'failed' || !res.ok) done(`${what}: failed${res.error ? ` (${res.error})` : ''}`, 'error');
-        else if (op.op === 'smoke') done(`${what}: passed`, 'ok');
-        else done(`${what}: updated${res.smoke?.ok ? '' : ', smoke test failed'}`, res.smoke?.ok ? 'ok' : 'warn');
+        // A smoke turn the CLI refused for its usage limit says nothing about the CLI itself
+        const smoke = s => s.ok ? 'passed' : s.limited_until ? `not run: usage limit until ${fmtTime(s.limited_until)}`
+          : `failed${s.error ? ` (${s.error})` : ''}`;
+        if (op.state === 'failed' || (!res.ok && !res.limited_until)) done(`${what}: failed${res.error ? ` (${res.error})` : ''}`, 'error');
+        else if (op.op === 'smoke') done(`${what}: ${smoke(res)}`, res.ok ? 'ok' : 'warn');
+        else done(`${what}: updated, smoke test ${smoke(res.smoke || {})}`, res.smoke?.ok ? 'ok' : 'warn');
       }
       if (r.view === 'agents') renderAgents();
       break;

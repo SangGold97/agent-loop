@@ -169,8 +169,8 @@ def test_claude_quota_from_rate_limit_event():
 
 def test_claude_quota_from_usage_command():
     text = ("You are currently using your subscription to power your Claude Code usage\n\n"
-            "Current session: 26% used · resets Oct 23, 5:20pm (Asia/Bangkok)\n"
-            "Current week (all models): 39% used · resets Oct 25, 7am (Asia/Bangkok)\n"
+            "Current session: 26% used · 35m of 5h · resets Oct 23, 5:20pm (Asia/Bangkok)\n"
+            "Current week (all models): 39% used · day 5 of 7 · resets Oct 25, 7am (Asia/Bangkok)\n"
             "Current week (Fable): 7% used\n")
     now = datetime(2026, 10, 23, 8, 0, tzinfo=timezone.utc).timestamp()
     assert agents.claude_usage(text, now) == [
@@ -210,6 +210,9 @@ def test_verify_and_checklist():
     # A plan names the score command in backticks; prose about the score is not a command
     plan = "- Score: 34.08 so far\nscore: lab x\n- score: `lab {role}` (checked on c8)\n- score: `other`"
     assert digest.score_command(plan) == "lab {role}" and digest.score_command("- score: 3") is None
+    # The meta-work's own line is the first `- own:` item; prose mentioning it is not one
+    assert digest.own_line("My own: notes\n- own: why is D 323 T?\n- own: later") == "why is D 323 T?"
+    assert digest.own_line("- [ ] own the merge") is None
     # A score is the last JSON line with a number score; without one, the end of the output says why
     out = 'building\n{"score": "x"}\n{"score": 3, "summary": "ok"}\ndone\n'
     assert digest.score_result(out) == {"score": 3, "summary": "ok"}
@@ -670,6 +673,9 @@ def test_claude_settings_exclude_instructions_above_the_agent(tmp_path):
         (ws / layer / "hooks.json").write_text('{"hooks": {"PreToolUse": []}}')
     worker, meta = (workspace.claude_settings_doc(ws, layer) for layer in ("worker", "meta"))
     assert worker["hooks"] == {"PreToolUse": []}
+    # Only the meta layer has the pursue Stop hook, which starts Python only with $LOOP_PURSUE set
+    stop = meta["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert stop.startswith("sh -c '[ -z \"$LOOP_PURSUE\" ] || exec ") and stop.endswith("-m agentloop.pursue'")
     # The platform repo (any parent) and the workspace root are hidden; meta/ and the worktree keep their own
     for doc in (worker, meta):
         assert str(tmp_path / "home" / "CLAUDE.md") in doc["claudeMdExcludes"]
@@ -811,11 +817,17 @@ def test_usage_limit_until_reads_the_reset():
     assert usage_limit_until("exit 1: rate limit exceeded, retry", now) is None
     assert usage_limit_until("Claude AI usage limit reached|1791300000", now) == 1791300000.0
     at = usage_limit_until("You've hit your usage limit. Upgrade to Pro ... or try again at 9:45 PM.", now)
-    assert time.localtime(at)[3:5] == (21, 45) and at > now
+    assert time.localtime(at)[3:5] == (21, 47) and at > now
+    # Within the named minute the reset is still ahead, not tomorrow's
+    late = usage_limit_until("You've hit your usage limit ... try again at 7:55 PM.", now + 20)
+    assert time.localtime(late)[2:5] == (6, 19, 57)
+    # Codex may name the date too: the time is that day's, never rolled to the next
+    dated = usage_limit_until("You've hit your usage limit ... try again at Oct 7th, 2026 1:26 AM.", now)
+    assert time.localtime(dated)[1:5] == (10, 7, 1, 28)
     morning = usage_limit_until("You've hit your limit · resets 3am (Asia/Saigon)", now)
-    assert time.localtime(morning)[2:5] == (7, 3, 0)
+    assert time.localtime(morning)[2:5] == (7, 3, 2)
     assert time.localtime(usage_limit_until("You've hit your session limit · resets 5pm (Asia/Bangkok)", now))[2:5] \
-        == (7, 17, 0)
+        == (7, 17, 2)
     assert usage_limit_until("usage limit reached", now) == now + 3600
     agy = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h56m17s."
     assert usage_limit_until(agy, now) == now + 2 * 3600 + 56 * 60 + 17

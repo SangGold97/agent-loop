@@ -18,7 +18,8 @@ from .config import state_dir
 from .runner import Runner, child_env
 
 UPDATE_CMD = {"claude": ["claude", "update"], "codex": ["codex", "update"], "agy": ["agy", "update"]}
-SMOKE_MODEL = {"claude": ("haiku", None), "codex": (None, "low"), "agy": ("gemini-3.8-flash", "low")}
+# agy runs on its default model: its catalog renames models across versions
+SMOKE_MODEL = {"claude": ("haiku", None), "codex": (None, "low"), "agy": (None, None)}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
@@ -52,6 +53,8 @@ async def smoke(name: str) -> dict:
     model, effort = SMOKE_MODEL[name]
     spec = RunSpec(agent=name, kind="worker", cwd=cwd, prompt="Reply with exactly: OK", model=model, effort=effort,
                    last_message_file=cwd / "last.txt" if name == "codex" else None)
+    if spec.last_message_file:  # a reply left by an earlier smoke turn must not pass for this one's
+        spec.last_message_file.unlink(missing_ok=True)
     started = time.time()
 
     async def ignore(_evt):
@@ -61,7 +64,7 @@ async def smoke(name: str) -> dict:
                              on_event=ignore, timeout_s=300)
     ok = "OK" in (res.final or "") and not res.error
     return {"ok": ok, "final": (res.final or "")[:200], "error": res.error[:400], "seconds": round(time.time() - started, 1),
-            "session": res.vendor_id}
+            "session": res.vendor_id, "limited_until": res.limited_until}
 
 
 def _ver(text: str) -> tuple:
@@ -142,8 +145,9 @@ async def refresh_models() -> dict:
     return catalog
 
 
-CLAUDE_USAGE_RE = re.compile(r"^Current (session|week)(?: \((.+?)\))?: (\d+)% used(?: · resets (.+?) \((.+?)\))?$",
-                             re.M)
+# Progress notes may sit between the share and the reset ("4% used · 35m of 5h · resets Dec 17, 9:50pm (…)")
+CLAUDE_USAGE_RE = re.compile(r"^Current (session|week)(?: \((.+?)\))?: (\d+)% used(?: · (?!resets )[^·\n]*)*"
+                             r"(?: · resets (.+?) \((.+?)\))?$", re.M)
 
 
 async def read_quota(name: str) -> list[dict]:

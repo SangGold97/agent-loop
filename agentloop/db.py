@@ -78,6 +78,8 @@ class DB:
                               "AND i.goal=notes.goal AND i.kind='note' AND i.consumed=0 "
                               "AND json_extract(i.payload, '$.id')=notes.seq) THEN 'queued' ELSE 'delivered' END "
                               "WHERE status='approved'")
+            # Pursue events from before the meta-work's Stop hook replaced them
+            self.conn.execute("UPDATE inbox SET consumed=1 WHERE kind='pursue' AND consumed!=1")
             for table, col in DROPPED_COLUMNS:
                 if col in [r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")]:
                     self.conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")

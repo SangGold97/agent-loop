@@ -745,7 +745,7 @@ def test_long_job_outlives_its_turn_and_resumes_the_worker(server, monkeypatch):
     assert not jobs_tmp_root().exists() or not any(jobs_tmp_root().iterdir())
 
 
-def test_pursue_and_check_in_wake_the_meta_work_at_no_meta_turn(server, monkeypatch):
+def test_pursue_keeps_the_turn_going_and_check_in_wakes_the_meta_work(server, monkeypatch):
     client, engine = server
     monkeypatch.setattr(engine_mod, "JOB_WAIT_S", 1)  # `loop run` leaves its job to the background at once
     client.post("/api/workspaces", json={"name": "checkin"})
@@ -754,7 +754,7 @@ def test_pursue_and_check_in_wake_the_meta_work_at_no_meta_turn(server, monkeypa
     (ws / "loop.yaml").write_text(yaml.safe_dump({**cfg, "idle_checkin_min": 0.02}))
     gid = client.post("/api/workspaces/checkin/goals", json={
         "title": "Check-in", "spec": "Wait for a job CHECKIN", "goal": "- the job was checked",
-        "config": goal_config()}).json()["id"]
+        "config": {**goal_config(), "meta_work": {**FAKE_ROLE, "pursue": True}}}).json()["id"]
     client.post(f"/api/goals/checkin/{gid}/start")
     wait_for(lambda: client.get(f"/api/goals/checkin/{gid}").json()["row"]["status"] == "awaiting_review", timeout=30)
     # The kickoff turn left its job running; the check-in names it with its log
@@ -762,13 +762,33 @@ def test_pursue_and_check_in_wake_the_meta_work_at_no_meta_turn(server, monkeypa
     text = (ws / "goals" / gid / ".checkin.txt").read_text()
     assert text.startswith("[Check-in] All agents have been idle for 0.02 min.")
     assert f"Running job {job['id']} of {job['session']}, for " in text and f"log {job['log']}" in text
-    # The kickoff turn ended with its job in flight: one pursue event followed, not another after its own turn
+    # The kickoff turn tried to end with its job in flight: its Stop hook asked it to go on with each pursue
+    # message once, quoting the own line, then let it end
     pursued = (ws / "goals" / gid / ".pursue.txt").read_text().split("\n---\n")[:-1]
-    assert len(pursued) == 1
-    assert pursued[0].startswith(f"[System] Still running: {job['id']} (job of {job['session']}, ")
-    assert "Their results start your next turn.\nThe goal is still open: check the job.\n" in pursued[0]
+    assert len(pursued) == len(engine_mod.PURSUE_TEXTS)
+    assert pursued[0].startswith("You have worked ")
+    assert f"in flight: job {job['id']} of {job['session']} has run " in pursued[0]
+    assert "Your own line: is the job's output right?. Which assumption" in pursued[0]
+    assert pursued[2].endswith("carry it one step further with what this turn has taught you.")
     # Only the kickoff turn counts against the budget
     assert engine.db.one("SELECT meta_turns FROM goals WHERE ws='checkin' AND id=?", gid)["meta_turns"] == 1
+    # Quick turns that used every pursue message: the third in a row within CHALLENGE_MIN asks the advisor to
+    # challenge how they ended; a turn that did not use them all starts the count afresh
+    asked = []
+    monkeypatch.setattr(engine, "advise", lambda caller, prompt, follow_up=None: asked.append(prompt))
+    orch = engine.db.session(engine.goal_row("checkin", gid)["meta_work"])
+    for spent in (True, True, False, True, True):
+        engine.challenge(orch, 60, "Waiting for the job.", spent)
+    assert not asked
+    engine.challenge(orch, 60, "Nothing can move before the job ends.", True)
+    assert len(asked) == 1 and asked[0].startswith("[Challenge] The platform opened this consultation")
+    assert "within 3 min in all" in asked[0] and "> Nothing can move before the job ends." in asked[0]
+    assert "Its own\nline: is the job's output right?." in asked[0]
+    notice = engine.db.one("SELECT * FROM inbox WHERE ws='checkin' AND kind='system' ORDER BY id DESC LIMIT 1")
+    assert notice["deferred"] and "asked the advisor to challenge how they ended" in notice["payload"]
+    for _ in range(3):  # the count starts afresh after a challenge; long turns raise none
+        engine.challenge(orch, 600, "Waiting.", True)
+    assert len(asked) == 1
     wait_for(lambda: not [p for p in psutil.process_iter(["cmdline"]) if p.info["cmdline"] == ["sleep", "299"]],
              timeout=10)
 
@@ -845,6 +865,14 @@ def test_cli_usage_limits_are_kept_shown_and_warned(server, monkeypatch):
         # A CLI the goal's config gives no role (agy is disabled for its workers) is not its concern
         engine.set_quota("agy", high)
         assert not engine.db.q("SELECT id FROM inbox WHERE ws='usage' AND payload LIKE '%agy has used%'")
+        # A turn's report keeps the windows it leaves out until their reset passes; the usage command replaces all
+        now = time.time()
+        engine.set_quota("agy", [{"name": "7d", "used": 0.5, "resets_at": now + 86400},
+                                 {"name": "30d", "used": 0.1, "resets_at": now - 60}])
+        engine.set_quota("agy", [{"name": "5h", "used": 0.1, "resets_at": now + 3600}])
+        assert sorted(w["name"] for w in engine.quotas["agy"]["windows"]) == ["5h", "7d"]
+        engine.set_quota("agy", [{"name": "5h", "used": 0.2, "resets_at": now + 3600}], full=True)
+        assert engine.quotas["agy"]["windows"] == [{"name": "5h", "used": 0.2, "resets_at": now + 3600}]
         # Low disk wakes the meta-work once, and again only after free disk has recovered
         kicked = []
         monkeypatch.setattr(engine, "kick", lambda ws, g: kicked.append(ws))
@@ -1195,7 +1223,6 @@ def test_meta_work_job_result_reaches_it_as_an_event(server, monkeypatch):
 
 def test_meta_work_rotates_after_its_compactions(server, monkeypatch):
     client, engine = server
-    monkeypatch.setattr(engine, "pursue", lambda *a: None)  # the worker's digest is the kickoff's next event
     client.post("/api/workspaces", json={"name": "rotate"})
     ws = Path(engine.wsp("rotate"))
     conf = {**goal_config(), "meta_work": {**FAKE_ROLE, "rotate_at_compact": 1}}

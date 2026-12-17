@@ -25,8 +25,11 @@ sessions, merges their work and closes the goal; the human steers from the web U
   goes into the goal's `inbox` table. `Engine.meta_loop` drains it into one meta-work turn; items stay in flight
   (`consumed=2`) until the turn ends and go back to the queue on crash or restart. When all its agents have been
   idle for `idle_checkin_min`, `Engine.check_in` (infra loop) queues a `[Check-in]`, whose turn alone costs no meta turn.
-  A turn that ends normally with work in flight and nothing queued gets a pursue event (`Engine.pursue`,
-  `PURSUE_TEXT`), at most once per `idle_checkin_min` and never after a turn it opened; it too costs no meta turn.
+  With `meta_work.pursue` (Claude only), the meta layer's Stop hook (`agentloop/pursue.py`, wired in
+  `workspace.claude_settings_doc`, active with `$LOOP_PURSUE`) asks `Engine.pursue` whether a turn about to end
+  goes on: while work is in flight it gets the `PURSUE_TEXTS` in turn, quoting its own line (`- own:` in plan.md,
+  `digest.own_line`), reset by each event taken mid-turn. `Engine.challenge` opens a `[Challenge]` consultation
+  after `CHALLENGE_TURNS` quick turns in a row that used them all.
 - **Mid-turn delivery** (`goal.yaml → mid_turn`, off by default): `Engine.offer` hands a session in a turn what
   waits for it. Claude takes it on stdin (stream-json input kept open until the CLI is at rest, `Runner.write`);
   Codex and agy through the `agentloop/mailbox.py` hook, which runs while the session's `$LOOP_MAILBOX` flag
@@ -52,8 +55,8 @@ sessions, merges their work and closes the goal; the human steers from the web U
   `scores`, the ledger `goals/<goal>/scores.md`). The command is `search.score`, else the `- score:` line of
   plan.md (`Engine.score_command`). The worker keeps its slot and goes on from each score (`Engine.go_on`) until
   `SCORE_PATIENCE` scored turns in a row set no new best of its own (`Engine.stale`). Each scored turn's digest
-  carries its score (`Engine.score_note`); while the worker goes on, it is pushed deferred, so the meta-work gets
-  them all with the digest the worker reports with.
+  carries its score (`Engine.score_note`); while the worker goes on, it is pushed deferred and held out of the
+  meta-work's turns in between (`Engine.held`), so the meta-work gets them all with the digest the worker reports with.
 - **Jobs**: `loop run` runs its helper as a user service outside the turn's scope (`jobs`
   table); `Engine.wake_for_jobs` delivers the result as a worker turn or a meta-work event.
 - **Usage limits**: a turn the CLI refuses for its usage limit is not counted. At the reset, `wake_at` resumes the
@@ -72,7 +75,7 @@ sessions, merges their work and closes the goal; the human steers from the web U
   human-owned files.
 - **Config layering** (`config.py`): `DEFAULTS` < workspace `loop.yaml` < goal `goal.yaml` (only `GOAL_KEYS`).
 - **Prompts sent to agents** live in code as well as templates: `Engine.kickoff_text`, `mode_text`,
-  `language_rule`, the inbox messages pushed in `engine.py` (`[System]`, `[Budget exhausted]`, `[Handoff]`) and its `SCORE_*` texts,
+  `language_rule`, the inbox messages pushed in `engine.py` (`[System]`, `[Budget exhausted]`, `[Handoff]`) and its `SCORE_*`, `PURSUE_TEXTS` and `CHALLENGE_TEXT` texts,
   `digest.envelope`, and the `loop` help text in `cli.py`. `Engine.brief_text` quotes spec.md and goal.md in the
   kickoff, handoff, restart message and after a human edit of spec or goal.
 

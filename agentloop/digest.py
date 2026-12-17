@@ -51,7 +51,7 @@ def envelope(items: list[dict], brief: str | None = None) -> str:
         kind = it["kind"]
         if p.get("until") and p["until"] < time.time():
             continue
-        if kind in ("kickoff", "handoff", "system", "budget", "worker_done", "advice", "checkin", "pursue"):
+        if kind in ("kickoff", "handoff", "system", "budget", "worker_done", "advice", "checkin"):
             parts.append(p["text"])
         elif kind == "note":
             parts.append(f"[Human note #{p['id']}] {p['text']}")
@@ -80,6 +80,12 @@ def score_command(plan: str) -> str | None:
     are required, so that a line of prose about the score is never run."""
     m = re.search(r"^\s*(?:[-*]\s*)?score:\s*`([^`]+)`", plan, re.I | re.M)
     return m.group(1).strip() if m else None
+
+
+def own_line(plan: str) -> str | None:
+    """The question the meta-work works on first-hand: the first line `- own: <question>` of plan.md."""
+    m = re.search(r"^\s*[-*]\s*own:\s*(.+?)\s*$", plan, re.I | re.M)
+    return m.group(1) if m else None
 
 
 def score_result(out: str) -> dict:

@@ -19,7 +19,7 @@ DEFAULTS: dict = {
         # sized by role: the meta-work keeps its state in plan.md, a worker's turn needs more room, and an
         # advisor's consultation often reads hundreds of thousands of tokens in one turn
         "meta_work": {"agent": "claude", "model": "opus", "effort": "high",
-                      "autocompact": "200k", "rotate_at_compact": None, "chrome": False},
+                      "autocompact": "200k", "rotate_at_compact": None, "chrome": False, "pursue": False},
         "meta_advisor": {"agent": "claude", "model": "opus", "effort": "high", "autocompact": "500k"},
         "workers": {
             "claude": {"enabled": True, "model": "opus", "effort": "high", "autocompact": "250k"},

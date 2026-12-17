@@ -361,6 +361,8 @@ def create_app(api_url: str) -> FastAPI:
             return await engine.job_wait(caller, str(b.get("job", "")))
         elif cmd == "mail":  # the mailbox hook of a CLI without live input (mid-turn delivery)
             text = engine.mail_take(caller)
+        elif cmd == "pursue":  # the Stop hook of a Claude meta-work turn with pursue on
+            text = engine.pursue(caller) if caller["kind"] == "meta-work" else ""
         elif cmd == "job-end":
             text = engine.job_report(caller, str(b.get("job", "")), str(b.get("text", "")), b.get("rc"))
         else:

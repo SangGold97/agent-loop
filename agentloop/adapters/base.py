@@ -112,6 +112,7 @@ class Adapter:
 # a plain 429 rate limit is not one
 USAGE_LIMIT_RE = re.compile(
     r"usage limit|hit your (?:usage |session )?limit|limit reached|exhausted your quota|quota reached", re.I)
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 
 def usage_limit_until(text: str, now: float | None = None) -> float | None:
@@ -128,11 +129,16 @@ def usage_limit_until(text: str, now: float | None = None) -> float | None:
         return now + left.get("h", 0) * 3600 + left.get("m", 0) * 60 + left.get("s", 0)
     if m := re.search(r"\bin (\d+) (minute|hour|day)s?\b", text, re.I):
         return now + int(m.group(1)) * {"minute": 60, "hour": 3600, "day": 86400}[m.group(2).lower()]
-    if m := re.search(r"(?:at|resets?)\s+(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b", text, re.I):
-        hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "p" else 0)
+    if m := re.search(r"(?:at|resets?)\s+(?:([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4}),?\s+)?"
+                      r"(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b", text, re.I):
+        hour = int(m.group(4)) % 12 + (12 if m.group(6).lower() == "p" else 0)
         t = time.localtime(now)
-        at = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hour, int(m.group(2) or 0), 0, 0, 0, -1))
-        return at if at > now else at + 86400
+        day = (int(m.group(3)), MONTHS.index(m.group(1).lower()) + 1, int(m.group(2))) \
+            if m.group(1) and m.group(1).lower() in MONTHS else (t.tm_year, t.tm_mon, t.tm_mday)
+        # The clock time is cut down to the minute ("1:29 PM" for 13:29:22): two minutes on cover it and a
+        # skewed clock. A time of day already past names tomorrow's, unless the date is given
+        at = time.mktime((*day, hour, int(m.group(5) or 0), 0, 0, 0, -1)) + 120
+        return at if at > now or m.group(1) else at + 86400
     return now + 3600
 
 

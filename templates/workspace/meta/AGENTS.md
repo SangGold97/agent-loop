@@ -34,9 +34,10 @@ advisor extend you, they do not replace your judgment.
   own reasoning before acting on it, and before you write it into the plan or a worker's brief as a verdict,
   forecast or expected gain: keep the source's scope and caveats, and run the inverse-check skill on the premise
   it rests on.
-- While workers, the advisor or jobs run, continue your own work; end your turn when nothing useful is left,
-  as their results arrive as events. Events may also arrive during a turn, after a tool call: handle them then;
-  they are not repeated.
+- Keep a line of your own in `plan.md` as `- own: <question>`: the question the outcome depends on most, which
+  you work first-hand, also when a worker or the advisor is on it, since your attempt draws on the whole picture.
+  Advance it while others run; when its next step needs a result in flight, move the line to the next question.
+  Results arrive as events, also during a turn after a tool call: handle them then; they are not repeated.
 
 ### Files (in the goal dir)
 - `spec.md`, `goal.md`: if you think they are wrong, say so in `plan.md` and in your report. A spec reused from an

@@ -131,10 +131,15 @@ To run it on another machine and use the UI from this one, see [remote/README.md
   meta-work, the meta-work gets a `[Check-in]` naming the running jobs and their logs, so a job that hangs or goes
   wrong is looked at before it ends; if all is well it ends its turn. A turn on a check-in alone costs no meta turn
   of the budget.
-- When a meta-work turn ends normally while workers, advisors or jobs still run and nothing waits for it, the
-  meta-work gets a `[System] Still running: …` event (pursue) that asks it to work first-hand on the open question
-  none of them covers, or to name the result it waits for. It follows no turn it opened itself, comes at most once
-  per `idle_checkin_min`, and its turn alone costs no meta turn.
+- The meta-work keeps a line of its own in plan.md (`- own: <question>`): the question the outcome depends on
+  most, which it works first-hand even when a worker or the advisor is on it too. With pursue on (the `pursue` box
+  beside Claude in Chrome, `goal.yaml → meta_work.pursue`, Claude meta-work only), a meta-work turn about to end
+  while workers, advisors or jobs still run (or wait for a usage-limit reset) is asked by its Stop hook
+  (`agentloop/pursue.py`) to go on in the same turn: to test the weakest assumption under its line, to let its last
+  attempt choose the next, then to audit its conclusions and carry unfinished work further. Each message names how
+  long the turn has run and what is in flight. After three, the turn may end; an event the turn takes starts them
+  afresh, and one it cannot take ends it. Three turns in a row that end so within 15 minutes in all make the
+  platform ask the advisor to challenge how they ended (`[Challenge]`); the advice reaches the meta-work as usual.
 - VRAM is granted per job: `loop run --vram <GB> -- <cmd>` waits until one GPU has that much left
   to grant (its total minus `vram_reserve_gb`, minus every grant in full and what other programs use), then shows
   the job that GPU alone. VRAM has no hard cap, so a job may use more than its grant while the GPU has room; once

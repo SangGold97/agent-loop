@@ -69,18 +69,39 @@ JOB_WAIT_S = 90  # how long `loop run` shows a job's output before leaving it to
 # turn gets what waits
 MID_TURN_KINDS = ("worker_done", "advice", "note", "system", "file_changed")
 MID_TURN_UNTIL = 0.8
-# Pursue: a meta-work turn that ends normally while work is in flight is followed by this event, at most once per
-# idle_checkin_min and never after a turn it opened itself
-PURSUE_TEXT = """[System] Still running: {sessions}. {delivery}
-The goal is still open{open_items}.
-Until those results arrive, keep pursuing the goal instead of going idle. The
-work in flight covers what you handed out; the open question that the outcome
-depends on most, and that none of it covers, is yours to work on now. Do it
-first-hand: read the sources, run the checks, build the small trial, so that
-your next decision stands on evidence you have seen rather than on a report.
-If every step you can see depends on a result still in flight, waiting is the
-right call: name that result and the decision it will settle, then end your
-turn."""
+# Pursue (Claude meta-work, `meta_work.pursue`): a turn about to end while work is in flight is asked to go on by
+# its Stop hook, with these messages in turn; once all were used since the turn's last event, it may end. None says
+# how many there are or what ends them, so no answer opts out of the pursuit
+PURSUE_TEXTS = (
+    "You have worked {elapsed} on this turn; the goal is still open, with work in flight: {waits}. That work "
+    "answers the questions you handed out; the reasoning that ties them together is yours. Your own line: {own}. "
+    "Which assumption under it have you not tested yourself? Pick the weakest, design the cheapest check that "
+    "could prove it wrong, and run it. If you are stopping on a conclusion, such as no line can move or a "
+    "direction is closed, that conclusion is the assumption to test first: use the inverse-check skill on it.",
+    "{elapsed} into this turn; in flight: {waits}. Look at what your last attempt returned, including what "
+    "surprised you or failed. What does it change in your picture of the problem? Let that, rather than the plan "
+    "as it stood, choose the next attempt on your own line ({own}): the one whose result would most change what "
+    "you decide next. A worker or the advisor on the same question is no reason to stop; your attempt starts "
+    "from what you know and they do not.",
+    "{elapsed} into this turn; in flight: {waits}. Before you stop, audit the conclusions your plan now rests on: "
+    "what you treat as closed, what you believe cannot work, what you take a stage to cost at best. For each, ask "
+    "whether you saw the evidence yourself or took it from a report or a paper estimate. Take the weakest and try "
+    "to break it now, with the inverse-check skill or a small direct test. Then go back to the work you left "
+    "unfinished, the half-built trial, the derivation you set aside, the check you deferred, and carry it one "
+    "step further with what this turn has taught you.",
+)
+# CHALLENGE_TURNS meta-work turns in a row that each used every pursue message yet ran under CHALLENGE_MIN minutes
+# in all start a consultation that challenges how they ended
+CHALLENGE_TURNS = 3
+CHALLENGE_MIN = 15
+CHALLENGE_TEXT = """[Challenge] The platform opened this consultation, not the meta-work. Its last {n} turns ended
+within {mins} in all, each after it was asked three times to go on, while work was in flight: {waits}. Its own
+line: {own}. How those turns ended:
+
+{stops}
+
+Challenge the premise of those stops: find what it treats as settled or impossible without having tested it, and
+the line that can move now. Test what you can before you answer; your advice goes to the meta-work."""
 
 
 def clock(ts: float) -> str:
@@ -198,6 +219,10 @@ class Engine:
         self.live_turns: dict[str, dict] = {}
         self.scoring: dict[str, asyncio.Task] = {}  # worker -> the run of the score command on its turn
         self.mid_turn_got: dict[str, int] = {}
+        # Pursue: per meta-work turn, the messages asked since its last event and whether it ended with all used;
+        # per goal, the recent turns (seconds, final reply) that did so in a row (Engine.challenge)
+        self.pursuits: dict[str, dict] = {}
+        self.quick_stops: dict[tuple[str, str], list[tuple[float, str]]] = {}
         self.vram_settle: dict[int, float] = {}  # GPU index -> until when it is left alone after a stop
         self.ram_settle = 0.0  # until when the RAM pool is left alone after a stop
         self.bin_dir = state_dir() / "bin"
@@ -236,15 +261,17 @@ class Engine:
         return {mc["meta_work"]["agent"], mc["meta_advisor"]["agent"],
                 *(a for a, w in mc["workers"].items() if w.get("enabled", True))}
 
-    def set_quota(self, agent: str, windows: list[dict], ts: float = 0.0) -> None:
+    def set_quota(self, agent: str, windows: list[dict], ts: float = 0.0, full: bool = False) -> None:
         """Keep a CLI's latest usage-limit windows, reported at `ts` (0: now). A report older than the kept one is
-        dropped; windows it leaves out keep their last reading. When one passes QUOTA_WARN, every running goal
+        dropped. Windows a turn's report leaves out keep their last reading until their reset passes; a `full` one
+        (the CLI's usage command) replaces them all. When one passes QUOTA_WARN, every running goal
         whose config uses that CLI hears it once (deferred, so no meta turn is spent on it) and can move new workers to another CLI before
         this one refuses them; it hears again only after the window has dropped below QUOTA_WARN."""
         ts, old = ts or time.time(), self.quotas.get(agent) or {}
         if ts < old.get("ts", 0):
             return
-        merged = {w["name"]: w for w in old.get("windows", [])} | {w["name"]: w for w in windows}
+        kept = [] if full else [w for w in old.get("windows", []) if not w.get("resets_at") or w["resets_at"] > ts]
+        merged = {w["name"]: w for w in kept} | {w["name"]: w for w in windows}
         self.quotas[agent] = {"ts": ts, "windows": list(merged.values())}
         with contextlib.suppress(OSError):
             (state_dir() / "quotas.json").write_text(json.dumps(self.quotas))
@@ -549,7 +576,7 @@ class Engine:
         reports none keeps its last ones."""
         async def read(name: str) -> None:
             if windows := await agents.read_quota(name):
-                self.set_quota(name, windows)
+                self.set_quota(name, windows, full=True)
         await asyncio.gather(*map(read, agents.UPDATE_CMD))
 
     async def quota_loop(self) -> None:
@@ -1270,6 +1297,8 @@ class Engine:
             def take() -> None:  # in flight with the turn, like the events it started with (meta_loop)
                 self.db.x(f"UPDATE inbox SET consumed=2 WHERE id IN ({ids})")
                 self.notes_delivered(ws, gid, ids)
+                if sid in self.pursuits:  # new material: the pursue messages start afresh
+                    self.pursuits[sid]["asked"] = 0
             return text, take
         mail, jobs = self.pending(s)
         if not mail and not jobs:
@@ -1422,6 +1451,8 @@ class Engine:
                 spec.settings_file, spec.add_dirs = workspace.claude_settings(p, "meta"), [p]
                 # Only the meta-work may drive the human's Chrome, and only when the goal says so
                 spec.chrome = sess["kind"] == "meta-work" and bool(cfg["goal"]["meta_work"].get("chrome"))
+                if sess["kind"] == "meta-work" and cfg["goal"]["meta_work"].get("pursue"):
+                    spec.env["LOOP_PURSUE"] = "1"  # its Stop hook asks Engine.pursue
         if sess["agent"] == "codex":
             spec.last_message_file = self.logs(ws, sid)[0].with_name(f"{sid}.t{n}.last.txt")
         elif sess["agent"] == "agy":
@@ -1459,6 +1490,7 @@ class Engine:
         # Messages for the session reach this turn while it runs when mid-turn delivery is on (offer)
         self.live_turns[sid] = {"started": time.time(), "n": n, "events": events}
         self.mid_turn_got.pop(sid, None)
+        self.pursuits.pop(sid, None)
         try:
             res = await self.runner.run(sid, spec, raw_log=raw, event_log=events, on_event=on_event,
                                         timeout_s=cfg["turn_timeout_min"] * 60, memory_max_gb=mem,
@@ -1638,8 +1670,10 @@ class Engine:
                 if (retry := self.retry_at.get(key, 0)) > time.time():
                     self.wake_at(ws, gid, retry)
                     return
-                items = self.db.q("SELECT * FROM inbox WHERE ws=? AND goal=? AND consumed=0 ORDER BY id",
-                                  ws, gid)
+                # A held digest (a scored worker going on, or one the platform resumes after a usage limit) waits
+                # for the digest its worker reports with, also through the turns other events open meanwhile
+                items = [i for i in self.db.q("SELECT * FROM inbox WHERE ws=? AND goal=? AND consumed=0 ORDER BY id",
+                                              ws, gid) if not self.held(i)]
                 # Items stay in flight (2) until the turn completes, with those it takes while it runs (mid-turn
                 # delivery); failures put them back (0)
                 ids = ",".join(str(i["id"]) for i in items)
@@ -1691,7 +1725,9 @@ class Engine:
         wt = gitops.int_worktree(p, gid)
         start = gitops.head(wt) if wt.exists() else None
         repo_before = self.checkout_state(p / "repo")
+        began = time.time()
         res, n = await self.run_turn(orch, text, start_commit=start)
+        pursuit = self.pursuits.pop(orch["id"], {})
         reverted = workspace.enforce_protected(p)
         if res.leftover:
             self.db.push_inbox(ws, gid, "system", {"text": leftover_note(res.leftover, "your last turn")},
@@ -1728,10 +1764,11 @@ class Engine:
             self.publish("alert", ws=ws, goal=gid, text=f"Meta-work CLI {orch['agent']} hit its usage limit; the goal "
                                                         f"resumes after {clock(res.limited_until)}.")
             return end != start
+        if not res.error and not res.stopped:
+            self.challenge(orch, time.time() - began, res.final, pursuit.get("spent", False))
         m = self.goal_row(ws, gid)
-        # A turn on nothing but a check-in or pursue event, events it took mid-turn included, costs no meta turn
-        spent = self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed=2 "
-                            "AND kind NOT IN ('checkin', 'pursue')", ws, gid)
+        # A turn on nothing but a check-in, events it took mid-turn included, costs no meta turn
+        spent = self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed=2 AND kind!='checkin'", ws, gid)
         fields = {"meta_turns": m["meta_turns"] + bool(spent), "tokens": m["tokens"] + res.tokens}
         if reverted:
             self.db.push_inbox(ws, gid, "system", {"text": "[System] Reverted your edits to human-owned files: "
@@ -1813,8 +1850,6 @@ class Engine:
                 or self.goal_row(ws, gid)["final_turn"]:
             if progressed:  # work the meta-work did itself next to running workers counts too
                 self.set_goal(ws, gid, idle_streak=0)
-            if not pending and not self.goal_row(ws, gid)["final_turn"]:
-                self.pursue(ws, gid, items)
             return
         if (ws, gid) in self.ram_wait_goals:  # waiting for RAM is not idleness; the sampler sends the next event
             return
@@ -1830,30 +1865,77 @@ class Engine:
             await self.stop_goal(ws, gid, status="paused")
             self.publish("alert", ws=ws, goal=gid, text="Meta-work went idle; goal paused.")
 
-    def pursue(self, ws: str, gid: str, items: list[dict]) -> None:
-        """After a meta-work turn that ended normally with work in flight, open its next turn with PURSUE_TEXT,
-        unless that turn was itself opened by one or the last one is newer than idle_checkin_min."""
-        now, m = time.time(), self.goal_row(ws, gid)
-        if any(i["kind"] == "pursue" for i in items) or self.db.session(m["meta_work"])["status"] != "idle":
-            return
-        last = self.db.one("SELECT MAX(ts) AS ts FROM inbox WHERE ws=? AND goal=? AND kind='pursue'", ws, gid)["ts"]
-        if last and now - last < (workspace_config(self.wsp(ws))["idle_checkin_min"] or 0) * 60:
-            return
-        # What runs, with its role and how long its current turn (or the job) has run
-        running = []
+    def held(self, item: dict) -> bool:
+        if not (item["deferred"] and item["kind"] == "worker_done"):
+            return False
+        s = self.db.session(json.loads(item["payload"])["sid"])
+        return bool(s and (s["status"] == "running" or s["resume_at"]))
+
+    def in_flight(self, ws: str, gid: str) -> str:
+        """What runs, with its role and how long its current turn (or the job) has run, and what waits for a
+        usage-limit reset, with when it resumes; empty when nothing does."""
+        now, running = time.time(), []
         for s in self.workers(ws, gid, running_only=True) + self.advisors(ws, gid):
             t = self.db.one("SELECT MAX(started) AS ts FROM turns WHERE session=? AND status='running'", s["id"])
-            running.append(f"{s['id']} ({s['role']}, {span(now - (t['ts'] or s['created']))})")
-        running += [f"{j['id']} (job of {j['session']}, {span(now - j['started'])})" for j in self.db.q(
+            running.append(f"{s['id']} ({s['role']}) has run {span(now - (t['ts'] or s['created']))}")
+        running += [f"job {j['id']} of {j['session']} has run {span(now - j['started'])}" for j in self.db.q(
             "SELECT * FROM jobs WHERE ws=? AND goal=? AND status='running' ORDER BY started", ws, gid)]
-        if not running:
-            return
+        limited = [f"{s['id']} ({s['role']}) resumes at {clock(s['resume_at'])} (in {span(s['resume_at'] - now)})"
+                   for s in self.db.q("SELECT * FROM sessions WHERE ws=? AND goal=? AND resume_at IS NOT NULL "
+                                      "ORDER BY resume_at", ws, gid)]
+        return "; ".join(part for part in (", ".join(running), ", ".join(limited)) if part)
+
+    def own_text(self, ws: str, gid: str) -> str:
         plan = self.gdir(ws, gid) / "plan.md"
-        todo = re.findall(r"^\s*[-*] \[ \]\s*(.+?)\s*$", plan.read_text() if plan.exists() else "", re.M)[:5]
-        delivery = "Their results reach you in this turn as they arrive." if self.mid_turn(ws, gid) \
-            else "Their results start your next turn."
-        self.db.push_inbox(ws, gid, "pursue", {"text": PURSUE_TEXT.format(
-            sessions=", ".join(running), delivery=delivery, open_items=": " + "; ".join(todo) if todo else "")})
+        own = digest.own_line(plan.read_text() if plan.exists() else "")
+        return own or "none yet; name it in plan.md as a line `- own: <question>`"
+
+    def pursue(self, caller: dict) -> str:
+        """The Stop hook's answer in a Claude meta-work turn with pursue on: the next PURSUE_TEXTS message, which
+        keeps the turn going, or "" to let it end. It ends once every message was used since the turn's last event
+        (a mid-turn event starts them afresh), when an event waits that the turn has not taken (it starts the next
+        turn), when nothing is in flight, and in a budget's final turn or a goal no longer running."""
+        sid, ws, gid = caller["id"], caller["ws"], caller["goal"]
+        turn, m = self.live_turns.get(sid), self.goal_row(ws, gid)
+        state = self.pursuits.setdefault(sid, {"asked": 0, "spent": False})
+        if not turn or m["meta_work"] != sid or m["status"] != "running" or m["final_turn"] \
+                or not goal_config(self.wsp(ws), gid)["goal"]["meta_work"].get("pursue") \
+                or self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed=0 AND deferred=0", ws, gid):
+            return ""
+        if state["asked"] >= len(PURSUE_TEXTS):
+            state["spent"] = True
+            return ""
+        if not (waits := self.in_flight(ws, gid)):
+            return ""
+        state["asked"] += 1
+        return PURSUE_TEXTS[state["asked"] - 1].format(elapsed=span(time.time() - turn["started"]), waits=waits,
+                                                       own=self.own_text(ws, gid))
+
+    def challenge(self, orch: dict, secs: float, final: str, spent: bool) -> None:
+        """Count a meta-work turn that ended normally; after CHALLENGE_TURNS in a row that each used every pursue
+        message within CHALLENGE_MIN minutes in all, open a consultation that challenges how they ended. It waits
+        while a consultation runs, and the count starts afresh after it."""
+        ws, gid = orch["ws"], orch["goal"]
+        stops = self.quick_stops.setdefault((ws, gid), [])
+        if not spent:
+            stops.clear()
+            return
+        stops.append((secs, final))
+        del stops[:-CHALLENGE_TURNS]
+        if len(stops) < CHALLENGE_TURNS or sum(s for s, _ in stops) >= CHALLENGE_MIN * 60 or self.advisors(ws, gid):
+            return
+        text = CHALLENGE_TEXT.format(n=len(stops), mins=span(sum(s for s, _ in stops)), waits=self.in_flight(ws, gid),
+                                     own=self.own_text(ws, gid),
+                                     stops="\n\n".join(f"> {f.strip()[:1500]}".replace("\n", "\n> ") for _, f in stops))
+        stops.clear()
+        try:
+            self.advise(orch, text)
+        except AgentError as exc:  # no room in the budget, the advisor CLI at its limit, low RAM: no challenge
+            log.info("no challenge for %s/%s: %s", ws, gid, exc)
+            return
+        self.db.push_inbox(ws, gid, "system", {"text": (
+            f"[System] Your last {CHALLENGE_TURNS} turns ended quickly while work was in flight, so the platform "
+            "asked the advisor to challenge how they ended; its advice arrives as an [Advice] event.")}, deferred=True)
 
     async def finish(self, ws: str, gid: str, status: str, report: str, verify: list[dict], by: str) -> None:
         gdir = self.gdir(ws, gid)
