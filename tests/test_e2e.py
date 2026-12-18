@@ -697,6 +697,12 @@ def test_pursue_keeps_the_turn_going_and_check_in_wakes_the_meta_work(server, mo
     gid = client.post("/api/workspaces/checkin/goals", json={
         "title": "Check-in", "spec": "Wait for a job CHECKIN", "goal": "- the job was checked",
         "config": {**goal_config(), "meta_work": {**FAKE_ROLE, "pursue": True}}}).json()["id"]
+    asked = []
+
+    def advise(caller, prompt, follow_up=None):  # no advisor runs: the check-in below stays the only event
+        asked.append(prompt)
+        raise engine_mod.AgentError("no room")
+    monkeypatch.setattr(engine, "advise", advise)
     client.post(f"/api/goals/checkin/{gid}/start")
     wait_for(lambda: client.get(f"/api/goals/checkin/{gid}").json()["row"]["status"] == "awaiting_review", timeout=30)
     # The kickoff turn left its job running; the check-in names it with its log
@@ -705,32 +711,21 @@ def test_pursue_keeps_the_turn_going_and_check_in_wakes_the_meta_work(server, mo
     assert text.startswith("[Check-in] All agents have been idle for 0.02 min.")
     assert f"Running job {job['id']} of {job['session']}, for " in text and f"log {job['log']}" in text
     # The kickoff turn tried to end with its job in flight: its Stop hook asked it to go on with each pursue
-    # message once, quoting the own line, then let it end
+    # message in turn, quoting the own line, then let it end as it stopped again within CHALLENGE_MIN
     pursued = (ws / "goals" / gid / ".pursue.txt").read_text().split("\n---\n")[:-1]
     assert len(pursued) == len(engine_mod.PURSUE_TEXTS)
     assert pursued[0].startswith("You have worked ")
     assert f"in flight: job {job['id']} of {job['session']} has run " in pursued[0]
     assert "Your own line: is the job's output right?. Which assumption" in pursued[0]
     assert pursued[2].endswith("carry it one step further with what this turn has taught you.")
+    # Each one is in the turn's event log, numbered, for the UI
+    evs = [json.loads(line) for line in engine.logs("checkin", job["session"])[1].read_text().splitlines()]
+    assert [(e["pursue"], e["text"]) for e in evs if e.get("pursue")] == list(enumerate(pursued, 1))
     # Only the kickoff turn counts against the budget
     assert engine.db.one("SELECT meta_turns FROM goals WHERE ws='checkin' AND id=?", gid)["meta_turns"] == 1
-    # Quick turns that used every pursue message: the third in a row within CHALLENGE_MIN asks the advisor to
-    # challenge how they ended; a turn that did not use them all starts the count afresh
-    asked = []
-    monkeypatch.setattr(engine, "advise", lambda caller, prompt, follow_up=None: asked.append(prompt))
-    orch = engine.db.session(engine.goal_row("checkin", gid)["meta_work"])
-    for spent in (True, True, False, True, True):
-        engine.challenge(orch, 60, "Waiting for the job.", spent)
-    assert not asked
-    engine.challenge(orch, 60, "Nothing can move before the job ends.", True)
+    # That quick end asked the advisor to challenge it
     assert len(asked) == 1 and asked[0].startswith("[Challenge] The platform opened this consultation")
-    assert "within 3 min in all" in asked[0] and "> Nothing can move before the job ends." in asked[0]
-    assert "Its own\nline: is the job's output right?." in asked[0]
-    notice = engine.db.one("SELECT * FROM inbox WHERE ws='checkin' AND kind='system' ORDER BY id DESC LIMIT 1")
-    assert notice["deferred"] and "asked the advisor to challenge how they ended" in notice["payload"]
-    for _ in range(3):  # the count starts afresh after a challenge; long turns raise none
-        engine.challenge(orch, 600, "Waiting.", True)
-    assert len(asked) == 1
+    assert "tried to\nend 4 times within " in asked[0] and "Its own line: is the job's output right?." in asked[0]
     wait_for(lambda: not [p for p in psutil.process_iter(["cmdline"]) if p.info["cmdline"] == ["sleep", "299"]],
              timeout=10)
 

@@ -4,7 +4,8 @@ Normalized events emitted while a turn runs:
   init {vendor_id} · text {text} · thinking {text} · tool {name, detail}
   tool_result {text, error, tail?} · usage {context} · error {text}
   compacted {pre, post}: the CLI compacted the conversation (context tokens before and after)
-  message {text}: a message the turn took while it ran (CLIs with live input)
+  message {text, pursue?}: a message the turn took while it ran (CLIs with live input), or the pursue message
+    number `pursue` the Stop hook gave it (logged by the engine)
 """
 from __future__ import annotations
 

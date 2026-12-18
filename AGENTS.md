@@ -27,9 +27,9 @@ sessions, merges their work and closes the goal; the human steers from the web U
   idle for `idle_checkin_min`, `Engine.check_in` (infra loop) queues a `[Check-in]`, whose turn alone costs no meta turn.
   With `meta_work.pursue` (Claude only), the meta layer's Stop hook (`agentloop/pursue.py`, wired in
   `workspace.claude_settings_doc`, active with `$LOOP_PURSUE`) asks `Engine.pursue` whether a turn about to end
-  goes on: while work is in flight it gets the `PURSUE_TEXTS` in turn, quoting its own line (`- own:` in plan.md,
-  `digest.own_line`), reset by each event taken mid-turn. `Engine.challenge` opens a `[Challenge]` consultation
-  after `CHALLENGE_TURNS` quick turns in a row that used them all.
+  goes on: while work is in flight it gets the `PURSUE_TEXTS` in a cycle, quoting its own line (`- own:` in plan.md,
+  `digest.own_line`). A turn that tries to end again under `CHALLENGE_MIN` minutes after the last three ends, and
+  `Engine.challenge` opens a `[Challenge]` consultation on how it ended.
 - **Mid-turn delivery** (`goal.yaml → mid_turn`, off by default): `Engine.offer` hands a session in a turn what
   waits for it. Claude takes it on stdin (stream-json input kept open until the CLI is at rest, `Runner.write`);
   Codex and agy through the `agentloop/mailbox.py` hook, which runs while the session's `$LOOP_MAILBOX` flag

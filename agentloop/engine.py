@@ -62,8 +62,8 @@ JOB_WAIT_S = 90  # how long `loop run` shows a job's output before leaving it to
 MID_TURN_KINDS = ("worker_done", "advice", "note", "system", "file_changed")
 MID_TURN_UNTIL = 0.8
 # Pursue (Claude meta-work, `meta_work.pursue`): a turn about to end while work is in flight is asked to go on by
-# its Stop hook, with these messages in turn; once all were used since the turn's last event, it may end. None says
-# how many there are or what ends them, so no answer opts out of the pursuit
+# its Stop hook, with these messages in a cycle. None says how many there are or what ends them, so no answer opts
+# out of the pursuit
 PURSUE_TEXTS = (
     "You have worked {elapsed} on this turn; the goal is still open, with work in flight: {waits}. That work "
     "answers the questions you handed out; the reasoning that ties them together is yours. Your own line: {own}. "
@@ -82,13 +82,12 @@ PURSUE_TEXTS = (
     "unfinished, the half-built trial, the derivation you set aside, the check you deferred, and carry it one "
     "step further with what this turn has taught you.",
 )
-# CHALLENGE_TURNS meta-work turns in a row that each used every pursue message yet ran under CHALLENGE_MIN minutes
-# in all start a consultation that challenges how they ended
-CHALLENGE_TURNS = 3
+# A turn that tries to end again under CHALLENGE_MIN minutes after the last len(PURSUE_TEXTS) pursue messages ends,
+# and a consultation challenges how it ended
 CHALLENGE_MIN = 15
-CHALLENGE_TEXT = """[Challenge] The platform opened this consultation, not the meta-work. Its last {n} turns ended
-within {mins} in all, each after it was asked three times to go on, while work was in flight: {waits}. Its own
-line: {own}. How those turns ended:
+CHALLENGE_TEXT = """[Challenge] The platform opened this consultation, not the meta-work. Its last turn tried to
+end {n} times within {mins}, each time asked to go on, while work was in flight: {waits}. Its own line: {own}. How
+it stopped:
 
 {stops}
 
@@ -213,7 +212,6 @@ class Engine:
         # Pursue: per meta-work turn, the messages asked since its last event and whether it ended with all used;
         # per goal, the recent turns (seconds, final reply) that did so in a row (Engine.challenge)
         self.pursuits: dict[str, dict] = {}
-        self.quick_stops: dict[tuple[str, str], list[tuple[float, str]]] = {}
         self.vram_settle: dict[int, float] = {}  # GPU index -> until when it is left alone after a stop
         self.ram_settle = 0.0  # until when the RAM pool is left alone after a stop
         self.bin_dir = state_dir() / "bin"
@@ -1293,8 +1291,6 @@ class Engine:
             def take() -> None:  # in flight with the turn, like the events it started with (meta_loop)
                 self.db.x(f"UPDATE inbox SET consumed=2 WHERE id IN ({ids})")
                 self.notes_delivered(ws, gid, ids)
-                if sid in self.pursuits:  # new material: the pursue messages start afresh
-                    self.pursuits[sid]["asked"] = 0
             return text, take
         mail, jobs = self.pending(s)
         if not mail and not jobs:
@@ -1472,6 +1468,8 @@ class Engine:
         async def on_event(evt: dict) -> None:
             if evt["type"] == "init" and evt.get("vendor_id") and not sess["vendor_id"]:
                 self.db.update("sessions", {"id": sid}, vendor_id=evt["vendor_id"])
+            if evt["type"] == "text" and not evt.get("sub") and sid in self.live_turns:  # quoted by a challenge
+                self.live_turns[sid]["said"] = evt["text"]
             self.bus.publish({"type": "session_event", "ws": ws, "goal": gid, "session": sid, "turn": n,
                               "event": evt})
 
@@ -1709,7 +1707,6 @@ class Engine:
         wt = gitops.int_worktree(p, gid)
         start = gitops.head(wt) if wt.exists() else None
         repo_before = self.checkout_state(p / "repo")
-        began = time.time()
         res, n = await self.run_turn(orch, text, start_commit=start)
         pursuit = self.pursuits.pop(orch["id"], {})
         reverted = workspace.enforce_protected(p)
@@ -1756,8 +1753,8 @@ class Engine:
             self.publish("alert", ws=ws, goal=gid, text=f"Meta-work CLI {orch['agent']} hit its usage limit; the goal "
                                                         f"resumes after {clock(res.limited_until)}.")
             return end != start
-        if not res.error and not res.stopped:
-            self.challenge(orch, time.time() - began, res.final, pursuit.get("spent", False))
+        if not res.error and not res.stopped and "quick" in pursuit:
+            self.challenge(orch, *pursuit["quick"])
         m = self.goal_row(ws, gid)
         # A turn on nothing but a check-in, events it took mid-turn included, costs no meta turn
         spent = self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed=2 AND kind!='checkin'", ws, gid)
@@ -1877,51 +1874,46 @@ class Engine:
         return own or "none yet; name it in plan.md as a line `- own: <question>`"
 
     def pursue(self, caller: dict) -> str:
-        """The Stop hook's answer in a Claude meta-work turn with pursue on: the next PURSUE_TEXTS message, which
-        keeps the turn going, or "" to let it end. It ends once every message was used since the turn's last event
-        (a mid-turn event starts them afresh), when an event waits that the turn has not taken (it starts the next
-        turn), when nothing is in flight, and in a budget's final turn or a goal no longer running."""
+        """The Stop hook's answer in a Claude meta-work turn with pursue on: the next PURSUE_TEXTS message in a cycle,
+        which keeps the turn going, or "" to let it end: when it tries to end under CHALLENGE_MIN minutes after the
+        last len(PURSUE_TEXTS) messages (a challenge follows), when an event waits that the turn has not taken (it
+        starts the next turn), when nothing is in flight, and in a budget's final turn or a goal no longer running."""
         sid, ws, gid = caller["id"], caller["ws"], caller["goal"]
         turn, m = self.live_turns.get(sid), self.goal_row(ws, gid)
-        state = self.pursuits.setdefault(sid, {"asked": 0, "spent": False})
         if not turn or m["meta_work"] != sid or m["status"] != "running" or m["final_turn"] \
                 or not goal_config(self.wsp(ws), gid)["goal"]["meta_work"].get("pursue") \
-                or self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed=0 AND deferred=0", ws, gid):
+                or self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed=0 AND deferred=0", ws, gid) \
+                or not (waits := self.in_flight(ws, gid)):
             return ""
-        if state["asked"] >= len(PURSUE_TEXTS):
-            state["spent"] = True
+        # Times of the messages sent this turn and what the turn said at each stop
+        state = self.pursuits.setdefault(sid, {"sent": [], "stops": []})
+        sent, k, now = state["sent"], len(PURSUE_TEXTS), time.time()
+        state["stops"].append(turn.get("said", ""))
+        if len(sent) >= k and now - sent[-k] < CHALLENGE_MIN * 60:
+            state["quick"] = (now - sent[-k], state["stops"][-k - 1:])
             return ""
-        if not (waits := self.in_flight(ws, gid)):
-            return ""
-        state["asked"] += 1
-        return PURSUE_TEXTS[state["asked"] - 1].format(elapsed=span(time.time() - turn["started"]), waits=waits,
-                                                       own=self.own_text(ws, gid))
+        sent.append(now)
+        n = (len(sent) - 1) % k + 1
+        text = PURSUE_TEXTS[n - 1].format(elapsed=span(now - turn["started"]), waits=waits, own=self.own_text(ws, gid))
+        self._log_event(ws, gid, sid, turn["n"], turn["events"], {"type": "message", "text": text, "pursue": n})
+        return text
 
-    def challenge(self, orch: dict, secs: float, final: str, spent: bool) -> None:
-        """Count a meta-work turn that ended normally; after CHALLENGE_TURNS in a row that each used every pursue
-        message within CHALLENGE_MIN minutes in all, open a consultation that challenges how they ended. It waits
-        while a consultation runs, and the count starts afresh after it."""
+    def challenge(self, orch: dict, secs: float, stops: list[str]) -> None:
+        """Open a consultation that challenges how a meta-work turn ended quickly under pursue, unless one runs."""
         ws, gid = orch["ws"], orch["goal"]
-        stops = self.quick_stops.setdefault((ws, gid), [])
-        if not spent:
-            stops.clear()
+        if self.advisors(ws, gid):
             return
-        stops.append((secs, final))
-        del stops[:-CHALLENGE_TURNS]
-        if len(stops) < CHALLENGE_TURNS or sum(s for s, _ in stops) >= CHALLENGE_MIN * 60 or self.advisors(ws, gid):
-            return
-        text = CHALLENGE_TEXT.format(n=len(stops), mins=span(sum(s for s, _ in stops)), waits=self.in_flight(ws, gid),
+        text = CHALLENGE_TEXT.format(n=len(stops), mins=span(secs), waits=self.in_flight(ws, gid),
                                      own=self.own_text(ws, gid),
-                                     stops="\n\n".join(f"> {f.strip()[:1500]}".replace("\n", "\n> ") for _, f in stops))
-        stops.clear()
+                                     stops="\n\n".join(f"> {f.strip()[:1500]}".replace("\n", "\n> ") for f in stops))
         try:
             self.advise(orch, text)
         except AgentError as exc:  # no room in the budget, the advisor CLI at its limit, low RAM: no challenge
             log.info("no challenge for %s/%s: %s", ws, gid, exc)
             return
         self.db.push_inbox(ws, gid, "system", {"text": (
-            f"[System] Your last {CHALLENGE_TURNS} turns ended quickly while work was in flight, so the platform "
-            "asked the advisor to challenge how they ended; its advice arrives as an [Advice] event.")}, deferred=True)
+            "[System] Your last turn kept stopping while work was in flight, so the platform asked the advisor to "
+            "challenge how it ended; its advice arrives as an [Advice] event.")}, deferred=True)
 
     async def finish(self, ws: str, gid: str, status: str, report: str, verify: list[dict], by: str) -> None:
         gdir = self.gdir(ws, gid)
