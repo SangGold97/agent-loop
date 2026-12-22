@@ -36,7 +36,9 @@ DEFAULTS: dict = {
         "inverse_check": True,
     },
     "infra": {"pool_reserve_gb": 3, "worker_memory_max_gb": None, "vram_reserve_gb": 1},
-    "turn_timeout_min": 180,
+    # A turn has no time limit. Without a line of output for this many minutes the command it waits for is stopped,
+    # then the turn itself if it stays silent (0: never)
+    "stall_min": 90,
     "job_timeout_h": 9,  # a `loop run` job is stopped after this many hours
     # Minutes every agent of a running goal may stay idle, with nothing queued for the meta-work, before the
     # meta-work gets a check-in to look at the work in flight (0: never)

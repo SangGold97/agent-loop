@@ -114,6 +114,11 @@ With `pursue` on (Claude meta-work), a turn about to end while work is still in 
 keep going on its own question (`- own:` in `plan.md`): test the weakest assumption, let the last attempt pick
 the next, audit its conclusions.
 
+### Turns as long as the work
+A turn has no time limit, so a meta-work can stay on a long-horizon task all day. Only silence counts as a hang:
+after `stall_min` minutes without output the platform stops the command the agent is waiting for, and the turn
+itself if it stays silent. A turn that was cut off resumes its session without repeating the events it had.
+
 ### Human on the loop through notes
 You write notes from the UI (`now` notes interrupt mid-turn when enabled); they override the plan. A meta-chat
 can draft a note for you, which reaches the meta-work only after you approve it. The UI shows plan progress, live
@@ -315,7 +320,7 @@ defaults:
   mid_turn: false          # deliver messages after the current tool call
   inverse_check: true      # remind meta sessions to check the premise of loop note/done/stop
 infra: {pool_reserve_gb: 3, vram_reserve_gb: 1}
-turn_timeout_min: 180
+stall_min: 90              # turns have no time limit; one silent this long has its command, then itself, stopped
 job_timeout_h: 9
 idle_checkin_min: 30
 mcp_servers: []

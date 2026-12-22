@@ -23,7 +23,8 @@ sessions, merges their work and closes the goal; the human steers from the web U
   (`db.py`, under `state/`).
 - **Event loop per goal**: everything for the meta-work (kickoff, worker digests, advice, notes, budget, system messages)
   goes into the goal's `inbox` table. `Engine.meta_loop` drains it into one meta-work turn; items stay in flight
-  (`consumed=2`) until the turn ends and go back to the queue on crash or restart. When all its agents have been
+  (`consumed=2`) until the turn ends and go back to the queue on crash or restart, but for those its session
+  already has (`consumed=3`, `Engine.events_seen`), as the next turn resumes that session. When all its agents have been
   idle for `idle_checkin_min`, `Engine.check_in` (infra loop) queues a `[Check-in]`, whose turn alone costs no meta turn.
   With `meta_work.pursue` (Claude only), the meta layer's Stop hook (`agentloop/pursue.py`, wired in
   `workspace.claude_settings_doc`, active with `$LOOP_PURSUE`) asks `Engine.pursue` whether a turn about to end
@@ -35,7 +36,12 @@ sessions, merges their work and closes the goal; the human steers from the web U
   Codex and agy through the `agentloop/mailbox.py` hook, which runs while the session's `$LOOP_MAILBOX` flag
   exists. Meta-work events taken mid-turn stay in flight with that turn; messages for a worker, advisor or
   meta-chat (`loop send` / `--follow-up` while it runs, chat input) wait in the `mail` table and start its next
-  turn when its running turn does not take them (`Engine.wake_for_jobs`, `_meta_chat_turn`).
+  turn when its running turn does not take them (`Engine.wake_for_jobs`, `_meta_chat_turn`). A meta-work turn due
+  for rotation (`rotate_at_compact`) or out of budget is asked to end instead (`Engine.wrap_up`), as neither
+  happens before it does.
+- **Long turns**: a turn has no time limit. `Runner.run` watches its silence: after `stall_min` without a line of
+  output it kills the command the CLI waits for, so the turn goes on, and the turn itself when there is none or
+  the silence lasts `STALL_GRACE_S` more. `loop run` jobs end after `job_timeout_h`.
 - **Advisor**: `loop advise` queues a question in the same inbox and at once dispatches a new `meta-advisor`
   session for one turn, alongside the asking meta-work turn; its final text returns as `[Advice]`.
   `--follow-up <sid>` resumes an idle consultation for one more turn instead (a running one gets it as mail), unless `meta_advisor` now

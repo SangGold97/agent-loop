@@ -294,6 +294,18 @@ def main():
                                                     "Create hello.py MIDHOOK")).group(1)
             (gdir / ".midhook-send.txt").write_text(loop("send", w, "--prompt", "HOOKMSG: mind the docstring"))
             text = "waiting for the worker"
+        elif "WRAPUP" in _spec(gdir) and prompt.startswith("[Kickoff]"):
+            # Compacted as often as the goal allows, it is asked to end while its worker's report waits
+            loop("spawn", "--agent", "fake", "--role", "coder", "--prompt", "Create hello.py")
+            text = read_message(timeout=60) or ""
+            (gdir / ".wrap.txt").write_text(text)
+        elif "STALL" in _spec(gdir) and "[Kickoff]" in prompt:
+            # Reacts to its prompt, then hangs without a command to stop
+            emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "looking"}]}})
+            time.sleep(600)
+        elif "STALL" in _spec(gdir):
+            (gdir / ".resumed.txt").write_text(f"{resume}\n{prompt}")
+            text = loop("done", "--status", "success", stdin="- resumed")
         elif "QUEUESEND" in _spec(gdir) and "[Kickoff]" in prompt:
             # Without mid-turn delivery, a message to a running worker starts its next turn
             w = re.search(r"Spawned (w-\w+)", loop("spawn", "--agent", "fake", "--role", "coder", "--prompt",
