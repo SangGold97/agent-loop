@@ -35,7 +35,7 @@ infra:
   worker_memory_max_gb: null  # optional hard cap per session on top of the pool (null = pool only)
   vram_reserve_gb: 1          # VRAM kept free on each GPU; below it the newest job on that GPU is stopped
 
-turn_timeout_min: 180
+stall_min: 90                 # no output for this long: the command a turn waits for is stopped, then the turn (0 = never)
 job_timeout_h: 9              # a `loop run` job is stopped after this many hours
 idle_checkin_min: 30          # all agents of a running goal idle this long: the meta-work gets a check-in (0 = never)
 

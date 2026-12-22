@@ -97,17 +97,41 @@ class CodexAdapter(Adapter):
             out.append({"type": "error", "text": short(o.get("message", ""), 400)})
         return out
 
-    def finish(self, st: ParseState, s: RunSpec) -> None:
+    @staticmethod
+    def rollout(st: ParseState, s: RunSpec) -> Path | None:
+        """The thread's rollout, the log Codex keeps of it."""
         vendor_id = st.vendor_id or s.resume_id
         if not (s.codex_home and vendor_id):
+            return None
+        return max(Path(s.codex_home, "sessions").rglob(f"rollout-*{vendor_id}.jsonl"), default=None)
+
+    def compactions(self, st: ParseState, s: RunSpec) -> int:
+        # Only the rollout tells of them; each look reads on from the end of the last one
+        look = st.steps.setdefault("rollout", {"path": None, "at": 0, "n": 0})
+        look["path"] = look["path"] or self.rollout(st, s)
+        if not look["path"]:
+            return 0
+        with look["path"].open("rb") as fh:
+            fh.seek(look["at"])
+            for line in fh:
+                if not line.endswith(b"\n"):  # still being written
+                    break
+                look["at"] += len(line)
+                if b'"compacted"' in line:
+                    o = json.loads(line)
+                    look["n"] += o.get("type") == "compacted" and epoch(o.get("timestamp")) >= st.started
+        return look["n"]
+
+    def finish(self, st: ParseState, s: RunSpec) -> None:
+        path = self.rollout(st, s)
+        if not path:
             return
-        files = sorted(Path(s.codex_home, "sessions").rglob(f"rollout-*{vendor_id}.jsonl"))
         # The rollout logs the thread's running total after every model call, also for a turn stopped before
         # turn.completed: this turn's tokens are its growth since this run's first task started. The TUI's context
         # figure is the last call's size. Usage limits and compactions come only from the rollout too.
         total = before = last = None
         in_turn = False
-        for line in files[-1].read_text().splitlines() if files else []:
+        for line in path.read_text().splitlines():
             if '"task_started"' not in line and '"token_count"' not in line and '"compacted"' not in line:
                 continue
             try:

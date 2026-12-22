@@ -103,6 +103,10 @@ class Adapter:
     def final_text(self, st: ParseState, spec: RunSpec) -> str:
         return st.final if st.final is not None else st.last_text
 
+    def compactions(self, st: ParseState, spec: RunSpec) -> int:
+        """Times the CLI has compacted the conversation so far in the running turn."""
+        return st.compactions
+
     def finish(self, st: ParseState, spec: RunSpec) -> None:
         """Last look at CLI-side state once the process has exited (no-op by default)."""
 

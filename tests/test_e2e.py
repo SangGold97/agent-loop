@@ -427,6 +427,32 @@ def test_meta_usage_limit_waits_for_reset(server, monkeypatch):
     assert row["fail_streak"] == 0
 
 
+def test_meta_usage_limit_ends_when_the_cli_reports_it_lifted(server):
+    client, engine = server
+    client.post("/api/workspaces", json={"name": "lifted"})
+    gid = client.post("/api/workspaces/lifted/goals", json={
+        "title": "Lifted", "spec": "Create hello.py", "goal": "- hello.py exists",
+        "config": goal_config()}).json()["id"]
+    # A limit recorded for a reset far ahead holds the meta-work, through a stop and a resume as well
+    engine.vendor_limits["fake"] = time.time() + 86400
+    loop = next(iter(engine.tasks)).get_loop()
+    try:
+        client.post(f"/api/goals/lifted/{gid}/start")
+        client.post(f"/api/goals/lifted/{gid}/stop")
+        client.post(f"/api/goals/lifted/{gid}/start")
+        time.sleep(2)
+        assert not engine.db.one("SELECT 1 FROM sessions WHERE ws='lifted' AND kind='meta-work' AND turns > 0")
+        # A usage reading with an exhausted window keeps it; one with none exhausted ends it, and the goal goes on
+        loop.call_soon_threadsafe(lambda: engine.set_quota("fake", [{"name": "5h", "used": 1.0}], full=True))
+        time.sleep(1)
+        assert engine.limit_until("fake")
+        loop.call_soon_threadsafe(lambda: engine.set_quota("fake", [{"name": "5h", "used": 0.0}], full=True))
+        wait_for(lambda: client.get(f"/api/goals/lifted/{gid}").json()["row"]["status"] == "awaiting_review")
+    finally:
+        engine.vendor_limits.clear()  # the fake CLI serves the other tests
+        engine.quotas.pop("fake", None)
+
+
 def test_meta_turn_cut_off_by_usage_limit_is_not_repeated(server, monkeypatch):
     client, engine = server
     monkeypatch.setattr("agentloop.engine.LIMIT_SLACK_S", 0)
@@ -1195,6 +1221,57 @@ def test_meta_work_rotates_after_its_compactions(server, monkeypatch):
     events = [json.loads(line) for line in engine.logs("rotate", metas[0]["id"])[1].read_text().splitlines()]
     assert {"type": "compacted", "pre": 210000, "post": 30000}.items() <= next(
         e for e in events if e["type"] == "compacted").items()
+
+
+def test_a_shutdown_cuts_turns_off_without_a_report(server):
+    client, engine = server
+    client.post("/api/workspaces", json={"name": "shutdown"})
+    gid = client.post("/api/workspaces/shutdown/goals", json={
+        "title": "Shutdown", "spec": "Create hello.py HANG", "goal": "- x", "config": goal_config()}).json()["id"]
+    client.post(f"/api/goals/shutdown/{gid}/start")
+    w = wait_for(lambda: engine.db.one("SELECT id FROM sessions WHERE ws='shutdown' AND kind='worker'"))["id"]
+    wait_for(lambda: engine.runner.running(w) and ("shutdown", gid) not in engine.meta_active)
+    loop = next(iter(engine.tasks)).get_loop()
+    asyncio.run_coroutine_threadsafe(engine.end_turns(("shutdown", gid)), loop).result(timeout=40)
+    # The worker's CLI is gone, but its turn is left for the restart to mark interrupted: no failure report
+    assert not engine.runner.running(w) and engine.db.session(w)["status"] == "running"
+    assert not engine.db.one("SELECT 1 FROM inbox WHERE ws='shutdown' AND kind='worker_done'")
+    client.post(f"/api/goals/shutdown/{gid}/stop")
+
+
+def test_long_turn_is_asked_to_end_when_its_session_is_due_for_rotation(server):
+    client, engine = server
+    conf = {**goal_config(), "mid_turn": True, "meta_work": {**FAKE_ROLE, "rotate_at_compact": 1}}
+    gdir, gid, view = run_goal(client, engine, "wrapup", "Create hello.py COMPACT WRAPUP", conf)
+    # The running turn got the request, not the worker's report, which went to the fresh session
+    wrap = (gdir / ".wrap.txt").read_text()
+    assert wrap.startswith("[System] Finish the step you are on and end this turn: this session has been compacted 1 time")
+    assert view["row"]["outcome"] == "success"
+    metas = engine.db.q("SELECT * FROM sessions WHERE ws='wrapup' AND kind='meta-work' ORDER BY created")
+    assert [m["status"] for m in metas][0] == "retired" and len(metas) == 2
+    assert "[Worker w-" in (gdir / ".handoff.txt").read_text()
+
+
+def test_stalled_meta_turn_resumes_without_repeating_its_events(server, monkeypatch):
+    client, engine = server
+    monkeypatch.setattr(engine_mod, "FAIL_RETRY_S", 0.05)
+    client.post("/api/workspaces", json={"name": "stall"})
+    path = engine.wsp("stall") / "loop.yaml"
+    assert client.put("/api/workspaces/stall/config", json={
+        "text": path.read_text().replace("stall_min: 90", "stall_min: 0.1")}).status_code == 200
+    gid = client.post("/api/workspaces/stall/goals", json={
+        "title": "Stall", "spec": "STALL", "goal": "- x", "config": {**goal_config(), "mid_turn": True}}).json()["id"]
+    client.post(f"/api/goals/stall/{gid}/start")
+    # Its prompt is in the conversation; a message the hung CLI never takes from its stdin is not
+    wait_for(lambda: engine.db.one("SELECT 1 FROM inbox WHERE ws='stall' AND consumed=3"), step=0.05)
+    engine.db.push_inbox("stall", gid, "system", {"text": "[System] LATE EVENT"})
+    engine.offer(engine.goal_row("stall", gid)["meta_work"])
+    assert engine.db.one("SELECT consumed FROM inbox WHERE ws='stall' AND payload LIKE '%LATE EVENT%'")["consumed"] == 2
+    wait_for(lambda: client.get(f"/api/goals/stall/{gid}").json()["row"]["status"] == "awaiting_review")
+    resumed, prompt = (path.parent / "goals" / gid / ".resumed.txt").read_text().split("\n", 1)
+    assert resumed == engine.db.one("SELECT vendor_id FROM sessions WHERE ws='stall' AND kind='meta-work'")["vendor_id"]
+    assert "[Kickoff]" not in prompt and "LATE EVENT" in prompt
+    assert "Your last turn was cut off (stopped after 0 min without output). Go on from where you stopped" in prompt
 
 
 def test_failing_meta_work_backs_off_and_recovers(server, monkeypatch):

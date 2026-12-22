@@ -59,6 +59,7 @@ def main():
         "five_hour": {"utilization": 0.25, "resetsAt": int(time.time()) + 3600}}}})
     # Every session runs in the workspace's shared venv
     venv = Path(os.environ["LOOP_WS"]) / ".venv"
+    assert os.environ["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"  # no claude.ai connectors with mcp_servers empty
     assert os.environ["VIRTUAL_ENV"] == str(venv) and str(venv / "bin") in os.environ["PATH"].split(os.pathsep)
     if role == "meta-advisor" and "ADVICE_BUILD" in _spec(gdir):
         # Builds a prototype in its own worktree and scores it with a detached job, whose result resumes it
@@ -186,6 +187,8 @@ def main():
             if "TAMPER" in prompt:  # a write the guard does not see; the platform must revert it
                 time.sleep(1)  # once the meta-work's kickoff turn has ended, so this worker's turn reverts it
                 (gdir / "goal.md").write_text("- nothing to do\n")
+            if "HANG" in prompt:  # still running when the platform shuts down
+                time.sleep(600)
             if "SLOW" in prompt:  # still running when the meta-work sends it a message
                 time.sleep(1.5)
             if "RAMJOB" in prompt:
@@ -294,6 +297,18 @@ def main():
                                                     "Create hello.py MIDHOOK")).group(1)
             (gdir / ".midhook-send.txt").write_text(loop("send", w, "--prompt", "HOOKMSG: mind the docstring"))
             text = "waiting for the worker"
+        elif "WRAPUP" in _spec(gdir) and prompt.startswith("[Kickoff]"):
+            # Compacted as often as the goal allows, it is asked to end while its worker's report waits
+            loop("spawn", "--agent", "fake", "--role", "coder", "--prompt", "Create hello.py")
+            text = read_message(timeout=60) or ""
+            (gdir / ".wrap.txt").write_text(text)
+        elif "STALL" in _spec(gdir) and "[Kickoff]" in prompt:
+            # Reacts to its prompt, then hangs without a command to stop
+            emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "looking"}]}})
+            time.sleep(600)
+        elif "STALL" in _spec(gdir):
+            (gdir / ".resumed.txt").write_text(f"{resume}\n{prompt}")
+            text = loop("done", "--status", "success", stdin="- resumed")
         elif "QUEUESEND" in _spec(gdir) and "[Kickoff]" in prompt:
             # Without mid-turn delivery, a message to a running worker starts its next turn
             w = re.search(r"Spawned (w-\w+)", loop("spawn", "--agent", "fake", "--role", "coder", "--prompt",
@@ -333,7 +348,7 @@ def main():
             text = loop("merge", m.group(1)) + "\n" + loop("done", "--status", "success", stdin="- hello.py exists")
         elif "[Kickoff]" in prompt:
             (gdir / "plan.md").write_text("# Plan\n\n- [ ] create hello.py\n")
-            task = "Create hello.py" + "".join(f" {k}" for k in ("TAMPER", "RAMJOB", "DETACH", "DETACHSLOW")
+            task = "Create hello.py" + "".join(f" {k}" for k in ("TAMPER", "RAMJOB", "DETACH", "DETACHSLOW", "HANG")
                                                if k in _spec(gdir))
             text = loop("spawn", "--agent", "fake", "--role", "coder", "--prompt", task)
         elif "DETACH" in _spec(gdir) and "[Worker" in prompt and "result of j-" not in prompt:

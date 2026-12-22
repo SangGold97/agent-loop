@@ -57,10 +57,13 @@ CPU_REARM_PCT = 70
 MIN_JOB_THREADS = 2  # fewest BLAS/OpenMP threads a `loop run` job gets by default, however busy the CPU is
 JOB_WAIT_S = 90  # how long `loop run` shows a job's output before leaving it to run in the background
 # Mid-turn delivery: the events that would start the meta-work's next turn reach its running turn instead (a budget
-# end opens its own final turn), and no turn past this share of turn_timeout_min gets more: it ends, and the next
-# turn gets what waits
+# end opens its own final turn)
 MID_TURN_KINDS = ("worker_done", "advice", "note", "system", "file_changed")
-MID_TURN_UNTIL = 0.8
+# A meta-work turn with mid-turn delivery on is asked to end once its session is due for rotation or its budget is
+# used up, and again after WRAP_REPEAT_MIN minutes; what arrives meanwhile starts the next turn
+WRAP_REPEAT_MIN = 15
+WRAP_TEXT = ("[System] Finish the step you are on and end this turn: {why}. Leave running workers, advisors and jobs "
+             "as they are; new events wait for the next turn.")
 # Pursue (Claude meta-work, `meta_work.pursue`): a turn about to end while work is in flight is asked to go on by
 # its Stop hook, with these messages in a cycle. None says how many there are or what ends them, so no answer opts
 # out of the pursuit
@@ -265,6 +268,14 @@ class Engine:
         with contextlib.suppress(OSError):
             (state_dir() / "quotas.json").write_text(json.dumps(self.quotas))
         self.publish("quota", agent=agent, **self.quotas[agent])
+        # A recorded usage limit ends early when the CLI's own usage command shows no window exhausted (a vendor
+        # can reset a window before the time it announced); goals whose meta-work waited for it go on now
+        if full and windows and agent in self.vendor_limits and all(w["used"] < 1.0 for w in windows):
+            log.info("usage limit of %s cleared early: its usage windows are no longer exhausted", agent)
+            self.vendor_limits.pop(agent)
+            for g in self.db.q("SELECT ws, id FROM goals WHERE status='running'"):
+                if goal_config(self.wsp(g["ws"]), g["id"])["goal"]["meta_work"]["agent"] == agent:
+                    self.kick(g["ws"], g["id"])
         for w in windows:
             key = (agent, w["name"])
             if w["used"] < QUOTA_WARN:
@@ -496,8 +507,9 @@ class Engine:
         subprocess.run(["systemctl", "--user", "stop", f"{unit_prefix()}-*.scope"], capture_output=True)
         # Scratch dirs of turns cut off by the shutdown; nothing runs any more to use them
         shutil.rmtree(scratch_root(), ignore_errors=True)
-        # Events handed to a meta turn that never finished go back to the queue
-        self.db.x("UPDATE inbox SET consumed=0 WHERE consumed=2")
+        # Events handed to a meta turn that never finished go back to the queue, but for those its session has
+        cut_off = {(r["ws"], r["goal"]) for r in self.db.q("SELECT DISTINCT ws, goal FROM inbox WHERE consumed IN (2, 3)")
+                   if self.requeue(r["ws"], r["goal"])}
         # Messages for sessions whose turn the restart cut off are not delivered; the restart notice names them
         undelivered = self.db.q("SELECT DISTINCT s.id, s.ws, s.goal FROM mail m JOIN sessions s ON s.id=m.session "
                                 "WHERE m.status='pending' AND s.kind IN ('worker', 'meta-advisor')")
@@ -545,6 +557,8 @@ class Engine:
             self.db.push_inbox(m["ws"], m["id"], "system", {"text": (
                 "[System] The platform restarted. " + (f"Interrupted workers: {', '.join(names)} "
                 "(continue them with `loop send`)." if names else "No workers were interrupted.")
+                + (" It cut your last turn off: go on from where you stopped; the events you had are not repeated."
+                   if (m["ws"], m["id"]) in cut_off else "")
                 + (f" Your messages to {', '.join(lost)} were not delivered." if lost else "")), "brief": True},
                 key="restart")
             self.kick(m["ws"], m["id"])
@@ -654,12 +668,25 @@ class Engine:
                         self.kick(ws, gid)
                 self.start_scheduled()
                 self.check_in()
+                for sid in list(self.live_turns):
+                    if (s := self.db.session(sid)) and s["kind"] == "meta-work" and self.wrap_up(s):
+                        self.offer(sid)
             except Exception:
                 log.exception("infra sample failed")
             tick = max(tick + SAMPLE_S, time.monotonic())
             await asyncio.sleep(tick - time.monotonic())
 
+    async def end_turns(self, goal: tuple[str, str] | None = None) -> None:
+        """Cut off the running turns (of one goal) as a crash would: they report nothing now, so a restart marks them
+        interrupted and its notice names them instead of each sending a failure."""
+        tasks = [t for t in self.tasks if goal in (None, self.task_goal.get(t))]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=30)
+
     async def shutdown(self) -> None:
+        await self.end_turns()
         for key in list(self.runner.procs):
             await self.runner.kill(key)
         # Detached jobs keep running in the pool slice across a restart
@@ -1264,23 +1291,41 @@ class Engine:
         # A follow-up reaches a running consultation framed as the question that opened it
         return f"[Consultation]\n{text}" if mid_turn and mail and s["kind"] == "meta-advisor" else text
 
-    def _waiting(self, s: dict | None) -> tuple[str, Callable[[], None]] | None:
+    def wrap_up(self, s: dict) -> str:
+        """Why the running turn of meta-work session `s` should end now; empty when it may go on."""
+        ws, gid = s["ws"], s["goal"]
+        if self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND kind='budget' AND consumed=0", ws, gid):
+            return "the goal's budget is used up, and its final turn comes next"
+        rotate = rotate_count(goal_config(self.wsp(ws), gid)["goal"]["meta_work"].get("rotate_at_compact"))
+        n = (s["compactions"] or 0) + self.runner.compactions(s["id"])
+        if rotate and n >= rotate:
+            return (f"this session has been compacted {n} time{'s' * (n != 1)}, so a fresh one takes over after one "
+                    "more turn, in which you write down its state")
+        return ""
+
+    def _waiting(self, s: dict | None, at_rest: bool = False) -> tuple[str, Callable[[], None]] | None:
         """What waits for session `s` that mid-turn delivery may hand to its running turn now, as its text and the
         step that marks it taken: for the meta-work the events that would start its next turn, for a worker or
-        advisor its messages and the results of its ended jobs, for a meta-chat the human's messages."""
+        advisor its messages and the results of its ended jobs, for a meta-chat the human's messages. A meta-work
+        turn that should wrap up is told so instead, unless it is ending anyway (`at_rest`)."""
         turn = s and self.live_turns.get(s["id"])
         if not turn:
             return None
         sid, ws, gid = s["id"], s["ws"], s["goal"]
-        cfg = goal_config(self.wsp(ws), gid)
-        # A turn near its time limit gets nothing more: it ends, and what waits starts the next turn
-        if not cfg["goal"].get("mid_turn") or \
-                time.time() - turn["started"] > MID_TURN_UNTIL * cfg["turn_timeout_min"] * 60:
+        if not self.mid_turn(ws, gid):
             return None
         if s["kind"] == "meta-work":
             m = self.goal_row(ws, gid)
             if m["meta_work"] != sid or m["status"] != "running" or sid in self.handing_off:
                 return None
+            if why := self.wrap_up(s):
+                if at_rest or time.time() - turn.get("wrap", 0) < WRAP_REPEAT_MIN * 60:
+                    return None
+
+                def asked() -> None:
+                    turn["wrap"] = time.time()
+                    turn["unseen"].append([])
+                return WRAP_TEXT.format(why=why), asked
             items = self.db.q(f"SELECT * FROM inbox WHERE ws=? AND goal=? AND consumed=0 AND deferred=0 AND kind IN "
                               f"({','.join('?' * len(MID_TURN_KINDS))}) ORDER BY id", ws, gid, *MID_TURN_KINDS)
             text = digest.envelope(items, self.brief_text(ws, gid))
@@ -1291,6 +1336,7 @@ class Engine:
             def take() -> None:  # in flight with the turn, like the events it started with (meta_loop)
                 self.db.x(f"UPDATE inbox SET consumed=2 WHERE id IN ({ids})")
                 self.notes_delivered(ws, gid, ids)
+                turn["unseen"].append([i["id"] for i in items])
             return text, take
         mail, jobs = self.pending(s)
         if not mail and not jobs:
@@ -1302,14 +1348,26 @@ class Engine:
                 self.mid_turn_got[sid] = self.mid_turn_got.get(sid, 0) + len(mail)
         return self.pending_text(s, mail, jobs, mid_turn=True), take
 
-    def offer(self, sid: str) -> bool:
+    def events_seen(self, agent: str, turn: dict, kind: str) -> None:
+        """Mark the events a meta-work session evidently has in its conversation, which a turn cut off later need not
+        repeat: its prompt's once it reacts, and those it took mid-turn once a CLI with live input echoes them, or
+        any other CLI goes on after its hook."""
+        first = not turn["reacted"]
+        n = first + 1 if kind == "message" else first if ADAPTERS[agent].live else len(turn["unseen"])
+        turn["reacted"] = True
+        ids = [i for batch in turn["unseen"][:n] for i in batch]
+        del turn["unseen"][:n]
+        if ids:
+            self.db.x(f"UPDATE inbox SET consumed=3 WHERE consumed=2 AND id IN ({','.join(map(str, ids))})")
+
+    def offer(self, sid: str, at_rest: bool = False) -> bool:
         """Hand a session in a turn what waits for it, when mid-turn delivery is on. A CLI with live input gets it on
         stdin now and takes it after its current tool call; the others take it through their mailbox hook, which
         runs while the session's mailbox flag exists. Returns whether the CLI was given a message. It never fails
         its caller (a running turn, `loop send`, the end of another turn): what it cannot deliver goes the usual way."""
         try:
             s = self.db.session(sid)
-            if not (waiting := self._waiting(s)):
+            if not (waiting := self._waiting(s, at_rest)):
                 return False
             text, take = waiting
             if self.runner.live(sid):
@@ -1358,10 +1416,16 @@ class Engine:
                       ws, gid)
             self.publish("note", ws=ws, goal=gid)
 
-    def requeue(self, ws: str, gid: str, deferred: bool = False) -> None:
-        """Put back the events of a meta-work turn that did not complete, those it took while it ran included."""
-        self.db.x(f"UPDATE inbox SET consumed=0{', deferred=1' if deferred else ''} WHERE ws=? AND goal=? "
-                  "AND consumed=2", ws, gid)
+    def requeue(self, ws: str, gid: str, deferred: bool = False) -> bool:
+        """Put back the events of a meta-work turn that did not complete. Those its session already has are done,
+        except (`deferred`) after a human stop, as another CLI may go on from there. Returns whether there were any."""
+        if deferred:
+            self.db.x("UPDATE inbox SET consumed=0, deferred=1 WHERE ws=? AND goal=? AND consumed IN (2, 3)", ws, gid)
+            return False
+        had = self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed=3", ws, gid)
+        self.db.x("UPDATE inbox SET consumed=CASE consumed WHEN 3 THEN 1 ELSE 0 END WHERE ws=? AND goal=? "
+                  "AND consumed IN (2, 3)", ws, gid)
+        return bool(had)
 
     # ---------- running one turn of any session ----------
     @staticmethod
@@ -1422,6 +1486,10 @@ class Engine:
                "LOOP_NUDGE": "1" if cfg["goal"].get("inverse_check") else "", "LOOP_TURN": str(n)}
         if sess["kind"] != "meta-chat":  # a GPU is handed to one job at a time, by `loop run --vram`
             env["CUDA_VISIBLE_DEVICES"] = ""
+        # Claude Code warns on every start about each claude.ai connector the MCP allowlist blocks; with none
+        # allowed it loads none
+        if not cfg["mcp_servers"]:
+            env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
         if not ADAPTERS[sess["agent"]].live:  # its mailbox hook runs while this flag exists (mid-turn delivery)
             env["LOOP_MAILBOX"] = mailbox(sid)
         spec = RunSpec(agent=sess["agent"], kind="worker" if worker else "meta", cwd=Path(sess["cwd"]),
@@ -1470,8 +1538,21 @@ class Engine:
                 self.db.update("sessions", {"id": sid}, vendor_id=evt["vendor_id"])
             if evt["type"] == "text" and not evt.get("sub") and sid in self.live_turns:  # quoted by a challenge
                 self.live_turns[sid]["said"] = evt["text"]
+            if evt["type"] in ("text", "thinking", "tool", "message") and (live := self.live_turns.get(sid)) \
+                    and live["unseen"]:
+                self.events_seen(sess["agent"], live, evt["type"])
             self.bus.publish({"type": "session_event", "ws": ws, "goal": gid, "session": sid, "turn": n,
                               "event": evt})
+
+        def on_stall(cmd: str) -> None:
+            mins = f"{cfg['stall_min']:g} min"
+            self._log_event(ws, gid, sid, n, events, {"type": "error", "text": f"stopped after {mins} without output: "
+                                                                               f"{cmd[:200]}"})
+            if sess["kind"] != "meta-chat":
+                self.db.push_inbox(ws, gid, "system", {"text": (
+                    f"[System] A command of {sid} was stopped after {mins} without output, and its turn goes on: "
+                    f"`{cmd[:200]}`. Work this long belongs in `loop run`.")})
+                self.kick(ws, gid)
 
         # Workers and the meta-work run project jobs, so both may get a per-session cap; a meta-chat only reads
         mem = cfg["infra"]["worker_memory_max_gb"] if sess["kind"] in ("worker", "meta-work", "meta-advisor") else None
@@ -1482,13 +1563,16 @@ class Engine:
         scratch = Path(spec.env["TMPDIR"])
         scratch.mkdir(parents=True, exist_ok=True)
         # Messages for the session reach this turn while it runs when mid-turn delivery is on (offer)
-        self.live_turns[sid] = {"started": time.time(), "n": n, "events": events}
+        # The events of a meta-work turn's prompt; a handoff turn carries none
+        carried = [i["id"] for i in self.db.q("SELECT id FROM inbox WHERE ws=? AND goal=? AND consumed=2", ws, gid)] \
+            if sess["kind"] == "meta-work" and sid not in self.handing_off else []
+        self.live_turns[sid] = {"started": time.time(), "n": n, "events": events, "unseen": [carried], "reacted": False}
         self.mid_turn_got.pop(sid, None)
         self.pursuits.pop(sid, None)
         try:
             res = await self.runner.run(sid, spec, raw_log=raw, event_log=events, on_event=on_event,
-                                        timeout_s=cfg["turn_timeout_min"] * 60, memory_max_gb=mem,
-                                        on_input=lambda: self.offer(sid))
+                                        stall_s=cfg["stall_min"] * 60, on_stall=on_stall, memory_max_gb=mem,
+                                        on_input=lambda: self.offer(sid, at_rest=True))
         finally:
             self.live_turns.pop(sid, None)
             mailbox(sid).unlink(missing_ok=True)
@@ -1669,7 +1753,7 @@ class Engine:
                     await self.stop_goal(ws, gid, status="paused")
                     self.publish("alert", ws=ws, goal=gid, text=f"Meta-work turn crashed, goal paused: {exc!r}")
                     return
-                self.db.x("UPDATE inbox SET consumed=1 WHERE ws=? AND goal=? AND consumed=2", ws, gid)
+                self.db.x("UPDATE inbox SET consumed=1 WHERE ws=? AND goal=? AND consumed IN (2, 3)", ws, gid)
                 await self.after_meta_turn(ws, gid, items, progressed)
         finally:
             self.meta_active.discard(key)
@@ -1757,7 +1841,8 @@ class Engine:
             self.challenge(orch, *pursuit["quick"])
         m = self.goal_row(ws, gid)
         # A turn on nothing but a check-in, events it took mid-turn included, costs no meta turn
-        spent = self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed=2 AND kind!='checkin'", ws, gid)
+        spent = self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed IN (2, 3) "
+                            "AND kind!='checkin'", ws, gid)
         fields = {"meta_turns": m["meta_turns"] + bool(spent), "tokens": m["tokens"] + res.tokens}
         if reverted:
             self.db.push_inbox(ws, gid, "system", {"text": "[System] Reverted your edits to human-owned files: "
@@ -1768,7 +1853,11 @@ class Engine:
             self.requeue(ws, gid, deferred=True)
         if res.error and not res.stopped and not res.limited_until:
             streak = fields["fail_streak"] = m["fail_streak"] + 1
-            self.requeue(ws, gid)  # redeliver the same events on the next attempt
+            # The next attempt gets the events the session lacks and goes on with those it has
+            if self.requeue(ws, gid):
+                self.db.push_inbox(ws, gid, "system", {"text": (
+                    f"[System] Your last turn was cut off ({res.error[:300]}). Go on from where you stopped; the "
+                    "events you had are not repeated.")})
             if streak >= FAIL_PAUSE:
                 self.retry_at.pop((ws, gid), None)
                 self.db.update("goals", {"ws": ws, "id": gid}, **fields)
@@ -1875,13 +1964,14 @@ class Engine:
 
     def pursue(self, caller: dict) -> str:
         """The Stop hook's answer in a Claude meta-work turn with pursue on: the next PURSUE_TEXTS message in a cycle,
-        which keeps the turn going, or "" to let it end: when it tries to end under CHALLENGE_MIN minutes after the
-        last len(PURSUE_TEXTS) messages (a challenge follows), when an event waits that the turn has not taken (it
-        starts the next turn), when nothing is in flight, and in a budget's final turn or a goal no longer running."""
+        which keeps the turn going, or "" to let it end: when it should wrap up, when it tries to end under
+        CHALLENGE_MIN minutes after the last len(PURSUE_TEXTS) messages (a challenge follows), when an event waits
+        that the turn has not taken (it starts the next turn), when nothing is in flight, and in a budget's final turn or a goal no longer running."""
         sid, ws, gid = caller["id"], caller["ws"], caller["goal"]
         turn, m = self.live_turns.get(sid), self.goal_row(ws, gid)
         if not turn or m["meta_work"] != sid or m["status"] != "running" or m["final_turn"] \
                 or not goal_config(self.wsp(ws), gid)["goal"]["meta_work"].get("pursue") \
+                or self.wrap_up(self.db.session(sid)) \
                 or self.db.one("SELECT 1 FROM inbox WHERE ws=? AND goal=? AND consumed=0 AND deferred=0", ws, gid) \
                 or not (waits := self.in_flight(ws, gid)):
             return ""

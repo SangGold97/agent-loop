@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable
 
+import psutil
+
 from .adapters import ADAPTERS, ParseState, RunSpec
 from .adapters.base import usage_limit_until
 from .config import PYTHON, home
@@ -23,6 +25,8 @@ from .config import PYTHON, home
 STRIP_ENV = {"CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_PLUGIN_DATA", "CODEX_HOME",
              "CODEX_THREAD_ID", "VIRTUAL_ENV"}
 STRIP_PREFIX = ("CLAUDE_CODE_", "CODEX_COMPANION_", "LOOP_")
+STALL_TICK_S = 30  # how often a turn's silence is checked
+STALL_GRACE_S = 600  # a turn still silent this long after its silent command was stopped is stopped itself
 _systemd: bool | None = None
 log = logging.getLogger("agentloop.runner")
 
@@ -51,6 +55,23 @@ def job_unit(jid: str) -> str:
     """Base name of a detached job's units (its `loop run` service and its job scope). The `<prefix>-*` pattern
     a restart stops does not match it, so the job survives a platform restart."""
     return f"{unit_prefix()}job-{jid}"
+
+
+def commands_since(pid: int, since: float) -> list[tuple[int, str]]:
+    """The processes under `pid` started from `since` (CLOCK_BOOTTIME) on, as (pid, command line)."""
+    found, hz = [], os.sysconf("SC_CLK_TCK")
+    try:
+        children = psutil.Process(pid).children(recursive=True)
+    except psutil.Error:
+        return found
+    for p in children:
+        try:
+            started = int(Path(f"/proc/{p.pid}/stat").read_text().rpartition(")")[2].split()[19]) / hz
+            if started >= since:
+                found.append((p.pid, " ".join(p.cmdline())))
+        except (OSError, psutil.Error):
+            continue
+    return found
 
 
 _pool_cgroup: Path | None = None
@@ -159,6 +180,7 @@ class Runner:
     def __init__(self):
         self.procs: dict[str, tuple[asyncio.subprocess.Process, str | None]] = {}
         # Open stdin of turns whose CLI takes messages while it runs (live input), with its adapter
+        self.states: dict[str, tuple] = {}  # running turn -> (adapter, ParseState, RunSpec)
         self.inputs: dict[str, tuple[asyncio.StreamWriter, object]] = {}
         self.stopping: set[str] = set()
         self.pool_gb: float | None = None
@@ -179,10 +201,15 @@ class Runner:
             self.pool_gb = None
 
     async def run(self, key: str, spec: RunSpec, *, raw_log: Path, event_log: Path,
-                  on_event: Callable[[dict], Awaitable[None]], timeout_s: float,
+                  on_event: Callable[[dict], Awaitable[None]], timeout_s: float | None = None,
+                  stall_s: float | None = None, on_stall: Callable[[str], None] | None = None,
                   memory_max_gb: float | None = None, on_input: Callable[[], bool] | None = None) -> TurnResult:
         """Run one turn. `on_input` hands the turn what waits for it: once its prompt is in and, for a CLI with
-        live input, each time the CLI is at rest; it returns whether it gave the CLI another message."""
+        live input, each time the CLI is at rest; it returns whether it gave the CLI another message.
+
+        A turn may take as long as it works. After `stall_s` without a line of output the command it waits for is
+        stopped (`on_stall` hears of it first) and the turn goes on; without one, or when the silence lasts, the
+        turn is stopped."""
         adapter = ADAPTERS[spec.agent]
         argv, unit = adapter.argv(spec), None
         # Every session gets a named scope in the shared pool slice so an unclean restart can find and stop
@@ -203,6 +230,10 @@ class Runner:
         except FileNotFoundError as exc:
             return TurnResult(None, "", 0, 0, 127, f"cannot start {argv[0]}: {exc}")
         self.procs[key] = (proc, unit)
+        self.states[key] = (adapter, st, spec)
+        # When the last line of output came: the monotonic clock measures the silence, so a suspended host does not
+        # count as one; the boot clock is the one process start times are given in
+        heard = {"mono": time.monotonic(), "boot": time.clock_gettime(time.CLOCK_BOOTTIME)}
         stderr_tail: list[str] = []
 
         async def feed_stdin():
@@ -224,6 +255,7 @@ class Runner:
         async def read_stdout():
             with raw_log.open("a") as raw, event_log.open("a") as evl:
                 async for line in proc.stdout:
+                    heard.update(mono=time.monotonic(), boot=time.clock_gettime(time.CLOCK_BOOTTIME))
                     try:
                         obj = json.loads(line)
                         events = adapter.parse(obj, st) if isinstance(obj, dict) else []
@@ -247,8 +279,37 @@ class Runner:
                         if st.is_error or not (on_input and on_input()):
                             self.close_input(key)
 
+        stalled = False
+
+        async def watch_silence():
+            nonlocal stalled
+            acted = 0.0  # when this silence was first acted on
+            while True:
+                await asyncio.sleep(min(STALL_TICK_S, stall_s / 4))
+                now = time.monotonic()
+                if now - heard["mono"] < stall_s:
+                    continue
+                if acted < heard["mono"]:
+                    acted = now
+                    # The command the CLI waits for started with its last line of output; its own helpers are older
+                    if cmds := commands_since(proc.pid, heard["boot"] - 5):
+                        if on_stall:
+                            on_stall(cmds[0][1])
+                        for pid, _ in cmds:
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        continue
+                elif now - acted < STALL_GRACE_S:
+                    continue
+                stalled = True
+                await self.kill(key)
+                return
+
         # Readers run to EOF even if the CLI exits before reading its prompt, so stderr is complete
         readers = [asyncio.ensure_future(read_stderr()), asyncio.ensure_future(read_stdout())]
+        watcher = asyncio.ensure_future(watch_silence()) if stall_s else None
         timed_out = False
         try:
             async with asyncio.timeout(timeout_s):
@@ -267,15 +328,22 @@ class Runner:
         finally:
             for task in readers:
                 task.cancel()
+            if watcher and stalled:
+                await watcher  # it is still clearing the scope
+            elif watcher:
+                watcher.cancel()
             self.procs.pop(key, None)
+            self.states.pop(key, None)
             self.close_input(key)
         stopped = key in self.stopping
         self.stopping.discard(key)
-        leftover = () if timed_out or stopped else reap_scope(unit, proc.pid)
+        leftover = () if timed_out or stalled or stopped else reap_scope(unit, proc.pid)
         rc = proc.returncode if proc.returncode is not None else -1
         error = st.error
         if timed_out:
             error = f"timed out after {timeout_s / 60:.0f} min"
+        elif stalled:
+            error = f"stopped after {(time.monotonic() - heard['mono']) / 60:.0f} min without output"
         elif stopped:
             error = "stopped"
         elif rc and not error:
@@ -283,12 +351,17 @@ class Runner:
         # In a thread: agy's finish asks its CLI for the usage limits, which takes a network round trip
         await asyncio.to_thread(adapter.finish, st, spec)
         final = adapter.final_text(st, spec) or ""
-        limited = usage_limit_until(f"{error}\n{final}") if error and not (stopped or timed_out) else None
+        limited = usage_limit_until(f"{error}\n{final}") if error and not (stopped or timed_out or stalled) else None
         return TurnResult(st.vendor_id, final, st.tokens, st.context, rc, error, stopped, leftover, limited,
                           quota=st.quota, quota_ts=st.quota_ts, compactions=st.compactions)
 
     def running(self, key: str) -> bool:
         return key in self.procs
+
+    def compactions(self, key: str) -> int:
+        """Times the running turn's CLI has compacted its conversation so far."""
+        adapter, st, spec = self.states.get(key, (None, None, None))
+        return adapter.compactions(st, spec) if adapter else 0
 
     def live(self, key: str) -> bool:
         """Whether the turn's CLI takes messages on stdin now (live input, not yet told to end)."""

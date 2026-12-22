@@ -1,11 +1,15 @@
+import asyncio
 import io
 import json
 import os
 import subprocess
+import sys
 import time
 from collections import deque, namedtuple
 from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 from agentloop import agents, digest, guard, infra
 from agentloop.adapters.agy import AgyAdapter
@@ -745,6 +749,48 @@ def test_codex_turn_tokens_from_rollout(tmp_path):
     st = ParseState(vendor_id="T1", started=start + 10)  # stopped before its task started
     CodexAdapter().finish(st, spec)
     assert st.tokens == 0
+
+
+def test_codex_compactions_of_the_running_turn(tmp_path):
+    line = lambda t: json.dumps({"timestamp": datetime.fromtimestamp(t, timezone.utc).isoformat(), "type": "compacted"}) + "\n"
+    start, spec = time.time(), RunSpec(agent="codex", kind="meta", cwd=tmp_path, prompt="x", codex_home=tmp_path)
+    st = ParseState(vendor_id="T1", started=start)
+    assert CodexAdapter().compactions(st, spec) == 0  # no rollout yet
+    (tmp_path / "sessions").mkdir()
+    path = tmp_path / "sessions/rollout-T1.jsonl"
+    path.write_text(line(start - 9) + line(start + 1) + line(start + 2)[:20])
+    assert CodexAdapter().compactions(st, spec) == 1  # neither an earlier turn's nor a line still being written
+    path.write_text(line(start - 9) + line(start + 1) + line(start + 2))
+    assert CodexAdapter().compactions(st, spec) == 2
+
+
+@pytest.mark.parametrize("script, stalled, commands", [
+    # A silent command is stopped and the CLI goes on; a CLI silent by itself is stopped; one at work is left alone
+    ("import subprocess, sys\nprint('{}', flush=True)\n"
+     "r = subprocess.run([sys.executable, '-c', 'import time; time.sleep(60)'])\nsys.exit(r.returncode != -9)", False, 1),
+    ("import time\nprint('{}', flush=True)\ntime.sleep(60)", True, 0),
+    ("import time\nfor _ in range(12):\n    print('{}', flush=True); time.sleep(0.5)", False, 0)])
+def test_only_a_silent_turn_is_stopped(tmp_path, monkeypatch, script, stalled, commands):
+    from agentloop import runner
+    from agentloop.adapters.base import Adapter
+
+    class Script(Adapter):
+        def argv(self, s):
+            return [sys.executable, "-c", script]
+
+        def parse(self, o, st):
+            return []
+
+    async def ignore(evt):
+        pass
+
+    monkeypatch.setitem(runner.ADAPTERS, "script", Script())
+    seen, began = [], time.monotonic()
+    res = asyncio.run(runner.Runner().run(
+        "script", RunSpec(agent="script", kind="worker", cwd=tmp_path, prompt=""), raw_log=tmp_path / "raw",
+        event_log=tmp_path / "events", on_event=ignore, stall_s=3, on_stall=seen.append))
+    assert time.monotonic() - began < 30 and len(seen) == commands
+    assert ("without output" in res.error) == stalled and (stalled or not res.error)
 
 
 def test_codex_quota_from_rollout(tmp_path):

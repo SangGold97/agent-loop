@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS turns(
   start_commit TEXT, end_commit TEXT, exit_code INT, tokens INT, final TEXT);
 CREATE TABLE IF NOT EXISTS inbox(
   id INTEGER PRIMARY KEY, ws TEXT, goal TEXT, ts REAL, kind TEXT, payload TEXT,
-  deferred INT DEFAULT 0, consumed INT DEFAULT 0);
+  deferred INT DEFAULT 0, consumed INT DEFAULT 0);  -- 0 queued, 2 in a turn, 3 in a turn whose session has it, 1 done
 CREATE TABLE IF NOT EXISTS notes(
   id INTEGER PRIMARY KEY, ws TEXT, goal TEXT, ts REAL, text TEXT, author TEXT,
   status TEXT, mode TEXT, source_session TEXT);
