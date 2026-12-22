@@ -268,6 +268,14 @@ class Engine:
         with contextlib.suppress(OSError):
             (state_dir() / "quotas.json").write_text(json.dumps(self.quotas))
         self.publish("quota", agent=agent, **self.quotas[agent])
+        # A recorded usage limit ends early when the CLI's own usage command shows no window exhausted (a vendor
+        # can reset a window before the time it announced); goals whose meta-work waited for it go on now
+        if full and windows and agent in self.vendor_limits and all(w["used"] < 1.0 for w in windows):
+            log.info("usage limit of %s cleared early: its usage windows are no longer exhausted", agent)
+            self.vendor_limits.pop(agent)
+            for g in self.db.q("SELECT ws, id FROM goals WHERE status='running'"):
+                if goal_config(self.wsp(g["ws"]), g["id"])["goal"]["meta_work"]["agent"] == agent:
+                    self.kick(g["ws"], g["id"])
         for w in windows:
             key = (agent, w["name"])
             if w["used"] < QUOTA_WARN:

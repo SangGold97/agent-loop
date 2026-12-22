@@ -427,6 +427,32 @@ def test_meta_usage_limit_waits_for_reset(server, monkeypatch):
     assert row["fail_streak"] == 0
 
 
+def test_meta_usage_limit_ends_when_the_cli_reports_it_lifted(server):
+    client, engine = server
+    client.post("/api/workspaces", json={"name": "lifted"})
+    gid = client.post("/api/workspaces/lifted/goals", json={
+        "title": "Lifted", "spec": "Create hello.py", "goal": "- hello.py exists",
+        "config": goal_config()}).json()["id"]
+    # A limit recorded for a reset far ahead holds the meta-work, through a stop and a resume as well
+    engine.vendor_limits["fake"] = time.time() + 86400
+    loop = next(iter(engine.tasks)).get_loop()
+    try:
+        client.post(f"/api/goals/lifted/{gid}/start")
+        client.post(f"/api/goals/lifted/{gid}/stop")
+        client.post(f"/api/goals/lifted/{gid}/start")
+        time.sleep(2)
+        assert not engine.db.one("SELECT 1 FROM sessions WHERE ws='lifted' AND kind='meta-work' AND turns > 0")
+        # A usage reading with an exhausted window keeps it; one with none exhausted ends it, and the goal goes on
+        loop.call_soon_threadsafe(lambda: engine.set_quota("fake", [{"name": "5h", "used": 1.0}], full=True))
+        time.sleep(1)
+        assert engine.limit_until("fake")
+        loop.call_soon_threadsafe(lambda: engine.set_quota("fake", [{"name": "5h", "used": 0.0}], full=True))
+        wait_for(lambda: client.get(f"/api/goals/lifted/{gid}").json()["row"]["status"] == "awaiting_review")
+    finally:
+        engine.vendor_limits.clear()  # the fake CLI serves the other tests
+        engine.quotas.pop("fake", None)
+
+
 def test_meta_turn_cut_off_by_usage_limit_is_not_repeated(server, monkeypatch):
     client, engine = server
     monkeypatch.setattr("agentloop.engine.LIMIT_SLACK_S", 0)
