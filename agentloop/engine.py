@@ -668,7 +668,17 @@ class Engine:
             tick = max(tick + SAMPLE_S, time.monotonic())
             await asyncio.sleep(tick - time.monotonic())
 
+    async def end_turns(self, goal: tuple[str, str] | None = None) -> None:
+        """Cut off the running turns (of one goal) as a crash would: they report nothing now, so a restart marks them
+        interrupted and its notice names them instead of each sending a failure."""
+        tasks = [t for t in self.tasks if goal in (None, self.task_goal.get(t))]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=30)
+
     async def shutdown(self) -> None:
+        await self.end_turns()
         for key in list(self.runner.procs):
             await self.runner.kill(key)
         # Detached jobs keep running in the pool slice across a restart
@@ -1468,6 +1478,10 @@ class Engine:
                "LOOP_NUDGE": "1" if cfg["goal"].get("inverse_check") else "", "LOOP_TURN": str(n)}
         if sess["kind"] != "meta-chat":  # a GPU is handed to one job at a time, by `loop run --vram`
             env["CUDA_VISIBLE_DEVICES"] = ""
+        # Claude Code warns on every start about each claude.ai connector the MCP allowlist blocks; with none
+        # allowed it loads none
+        if not cfg["mcp_servers"]:
+            env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
         if not ADAPTERS[sess["agent"]].live:  # its mailbox hook runs while this flag exists (mid-turn delivery)
             env["LOOP_MAILBOX"] = mailbox(sid)
         spec = RunSpec(agent=sess["agent"], kind="worker" if worker else "meta", cwd=Path(sess["cwd"]),

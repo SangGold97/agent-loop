@@ -1197,6 +1197,22 @@ def test_meta_work_rotates_after_its_compactions(server, monkeypatch):
         e for e in events if e["type"] == "compacted").items()
 
 
+def test_a_shutdown_cuts_turns_off_without_a_report(server):
+    client, engine = server
+    client.post("/api/workspaces", json={"name": "shutdown"})
+    gid = client.post("/api/workspaces/shutdown/goals", json={
+        "title": "Shutdown", "spec": "Create hello.py HANG", "goal": "- x", "config": goal_config()}).json()["id"]
+    client.post(f"/api/goals/shutdown/{gid}/start")
+    w = wait_for(lambda: engine.db.one("SELECT id FROM sessions WHERE ws='shutdown' AND kind='worker'"))["id"]
+    wait_for(lambda: engine.runner.running(w) and ("shutdown", gid) not in engine.meta_active)
+    loop = next(iter(engine.tasks)).get_loop()
+    asyncio.run_coroutine_threadsafe(engine.end_turns(("shutdown", gid)), loop).result(timeout=40)
+    # The worker's CLI is gone, but its turn is left for the restart to mark interrupted: no failure report
+    assert not engine.runner.running(w) and engine.db.session(w)["status"] == "running"
+    assert not engine.db.one("SELECT 1 FROM inbox WHERE ws='shutdown' AND kind='worker_done'")
+    client.post(f"/api/goals/shutdown/{gid}/stop")
+
+
 def test_long_turn_is_asked_to_end_when_its_session_is_due_for_rotation(server):
     client, engine = server
     conf = {**goal_config(), "mid_turn": True, "meta_work": {**FAKE_ROLE, "rotate_at_compact": 1}}
